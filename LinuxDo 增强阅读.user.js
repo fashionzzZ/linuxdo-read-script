@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LinuxDo 增强阅读
 // @namespace    https://linux.do/
-// @version      2.0.0
+// @version      2.1.0
 // @license      MIT
 // @description  在 LINUX DO 列表页点击标题即可弹窗预览整帖，楼中楼展示、点赞、回复、收藏、原图灯箱一应俱全，并按真实阅读节奏上报已读进度——无需离开列表页，也无需反复返回。
 // @author       Fashion
@@ -368,13 +368,27 @@
     /* 灯箱 */
     .ldp-lightbox{position:fixed;inset:0;z-index:2147483600;display:flex;
       flex-direction:column;background:rgba(0,0,0,.9);}
-    .ldp-lb-stage{flex:1;overflow:auto;display:flex;align-items:center;
-      justify-content:center;padding:20px;}
-    .ldp-lb-stage img{display:block;max-width:94vw;max-height:88vh;
-      width:auto;height:auto;border-radius:4px;cursor:zoom-out;
+    .ldp-lb-stage{flex:1;position:relative;overflow:hidden;padding:20px;
+      display:flex;align-items:center;justify-content:center;cursor:zoom-in;}
+    .ldp-lb-stage img{display:block;position:absolute;left:0;top:0;visibility:hidden;
+      transform-origin:0 0;user-select:none;-webkit-user-drag:none;
+      touch-action:none;border-radius:4px;
       box-shadow:0 10px 40px rgba(0,0,0,.6);}
     .ldp-lb-x{position:fixed;top:14px;right:18px;z-index:1;cursor:pointer;border:none;
       background:transparent;color:#fff;font-size:30px;line-height:1;}
+    .ldp-lb-ctrl{position:absolute;left:50%;bottom:18px;z-index:2;
+      transform:translateX(-50%);display:flex;align-items:center;gap:2px;
+      padding:4px 6px;border-radius:999px;background:rgba(20,20,20,.72);
+      border:1px solid rgba(255,255,255,.12);backdrop-filter:blur(8px);
+      box-shadow:0 6px 24px rgba(0,0,0,.45);user-select:none;}
+    .ldp-lb-ctrl[hidden]{display:none;}
+    .ldp-lb-ctrl button{border:none;background:transparent;color:#fff;
+      font-family:inherit;font-size:13px;line-height:1;padding:7px 10px;
+      border-radius:999px;cursor:pointer;}
+    .ldp-lb-ctrl button:hover{background:rgba(255,255,255,.14);}
+    .ldp-lb-ctrl .ldp-lb-pct{min-width:58px;font-size:12px;opacity:.9;
+      font-variant-numeric:tabular-nums;}
+    .ldp-lb-ctrl .ldp-lb-reset{font-size:12px;opacity:.85;}
 
     /* 楼中楼"展示更多回复"按钮 */
     .ldp-sub-actions{margin-left:22px;padding-left:14px;margin-top:2px;display:none;}
@@ -1712,21 +1726,235 @@
   /* ============ 3. 单图灯箱 ============ */
   function openLightbox(src) {
     if (!src) return;
+    const MIN_SCALE = 0.25;
+    const MAX_SCALE = 3;
+    const EPS = 0.01;
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
     const lb = document.createElement('div');
     lb.className = 'ldp-lightbox';
     lb.innerHTML = `
       <button class="ldp-lb-x" title="关闭（Esc）">×</button>
-      <div class="ldp-lb-stage"><img alt=""></div>`;
+      <div class="ldp-lb-stage"><img alt="" draggable="false"></div>
+      <div class="ldp-lb-ctrl" hidden>
+        <button type="button" class="ldp-lb-zoom-out" title="缩小">−</button>
+        <button type="button" class="ldp-lb-pct" title="点击回到 100%">100%</button>
+        <button type="button" class="ldp-lb-zoom-in" title="放大">+</button>
+        <button type="button" class="ldp-lb-reset" title="适应窗口">重置</button>
+      </div>`;
     const stage = lb.querySelector('.ldp-lb-stage');
     const img = lb.querySelector('.ldp-lb-stage img');
-    img.src = src;
-    const close = () => { lb.remove(); document.removeEventListener('keydown', onKey); };
+    const ctrl = lb.querySelector('.ldp-lb-ctrl');
+    const pctEl = lb.querySelector('.ldp-lb-pct');
+
+    let loaded = false;
+    let scale = 1;          // 相对图片自然尺寸
+    let fitScale = 1;
+    let panX = 0;
+    let panY = 0;
+    let dragging = false;
+    let moved = false;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let panStartX = 0;
+    let panStartY = 0;
+
+    // stage 内容区（不含 padding）尺寸与内边距
+    function metrics() {
+      const cs = getComputedStyle(stage);
+      const padX = parseFloat(cs.paddingLeft) || 0;
+      const padY = parseFloat(cs.paddingTop) || 0;
+      return {
+        padX,
+        padY,
+        w: Math.max(0, stage.clientWidth - padX - (parseFloat(cs.paddingRight) || 0)),
+        h: Math.max(0, stage.clientHeight - padY - (parseFloat(cs.paddingBottom) || 0)),
+      };
+    }
+
+    function updateCursor() {
+      stage.style.cursor = dragging ? 'grabbing'
+        : (scale <= fitScale + EPS ? 'zoom-in' : 'zoom-out');
+    }
+
+    function apply() {
+      const nw = img.naturalWidth || 1;
+      const nh = img.naturalHeight || 1;
+      const m = metrics();
+      const w = nw * scale;
+      const h = nh * scale;
+      // 平移边界：图比 stage 小则居中，否则保证图不被完全拖出视野
+      let tx, ty;
+      if (w <= m.w) {
+        tx = (m.w - w) / 2;
+        panX = 0;
+      } else {
+        tx = clamp((m.w - w) / 2 + panX, m.w - w, 0);
+        panX = tx - (m.w - w) / 2;
+      }
+      if (h <= m.h) {
+        ty = (m.h - h) / 2;
+        panY = 0;
+      } else {
+        ty = clamp((m.h - h) / 2 + panY, m.h - h, 0);
+        panY = ty - (m.h - h) / 2;
+      }
+      img.style.width = w + 'px';
+      img.style.height = h + 'px';
+      img.style.transform = `translate(${m.padX + tx}px, ${m.padY + ty}px)`;
+      pctEl.textContent = Math.round(scale * 100) + '%';
+      updateCursor();
+    }
+
+    // 以 stage 内坐标 (ax, ay) 为锚点缩放到 next，锚点保持不动
+    function zoomAt(next, ax, ay) {
+      if (!loaded) return;
+      const s0 = scale;
+      const s1 = clamp(next, MIN_SCALE, MAX_SCALE);
+      if (Math.abs(s1 - s0) < 1e-6) return;
+      const nw = img.naturalWidth || 1;
+      const nh = img.naturalHeight || 1;
+      const m = metrics();
+      const tx0 = m.padX + (m.w - nw * s0) / 2 + panX;
+      const ty0 = m.padY + (m.h - nh * s0) / 2 + panY;
+      const tx1 = ax - ((ax - tx0) / s0) * s1;
+      const ty1 = ay - ((ay - ty0) / s0) * s1;
+      panX = tx1 - m.padX - (m.w - nw * s1) / 2;
+      panY = ty1 - m.padY - (m.h - nh * s1) / 2;
+      scale = s1;
+      apply();
+    }
+
+    function fitToStage() {
+      const m = metrics();
+      const nw = img.naturalWidth || 1;
+      const nh = img.naturalHeight || 1;
+      return clamp(Math.min(1, m.w / nw, m.h / nh), MIN_SCALE, MAX_SCALE);
+    }
+
+    function reset() {
+      if (!loaded) return;
+      scale = fitScale;
+      panX = 0;
+      panY = 0;
+      apply();
+    }
+
+    function zoomCenter(factor) {
+      const m = metrics();
+      zoomAt(scale * factor, m.padX + m.w / 2, m.padY + m.h / 2);
+    }
+
+    function onLoaded() {
+      if (loaded) return;
+      loaded = true;
+      fitScale = fitToStage();
+      reset();
+      img.style.visibility = 'visible';
+      ctrl.hidden = false;
+    }
+
+    function close() {
+      lb.remove();
+      document.removeEventListener('keydown', onKey);
+    }
     function onKey(e) { if (e.key === 'Escape') close(); }
-    lb.querySelector('.ldp-lb-x').addEventListener('click', close);
-    img.addEventListener('click', (e) => { e.stopPropagation(); close(); });
+
+    // 拖拽平移；位移 ≤5px 视为单击
+    img.addEventListener('pointerdown', (e) => {
+      if (!loaded || e.button !== 0) return;
+      e.preventDefault();
+      dragging = true;
+      moved = false;
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      panStartX = panX;
+      panStartY = panY;
+      try { img.setPointerCapture(e.pointerId); } catch (err) {}
+      updateCursor();
+    });
+    img.addEventListener('pointermove', (e) => {
+      if (!dragging || e.pointerId !== pointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > 5) moved = true;
+      if (!moved) return;
+      e.preventDefault();
+      panX = panStartX + dx;
+      panY = panStartY + dy;
+      apply();
+    });
+    img.addEventListener('pointerup', (e) => {
+      if (!dragging || e.pointerId !== pointerId) return;
+      const isClick = !moved;
+      dragging = false;
+      pointerId = null;
+      try { img.releasePointerCapture(e.pointerId); } catch (err) {}
+      updateCursor();
+      if (!isClick) return;
+      // 适应窗口 → 100%（小图 fit 已是 100% 则到 200%）；否则一律回适应窗口
+      const target = Math.abs(scale - fitScale) < EPS
+        ? (fitScale < 1 ? 1 : 2)
+        : fitScale;
+      const r = stage.getBoundingClientRect();
+      zoomAt(target, e.clientX - r.left, e.clientY - r.top);
+    });
+    img.addEventListener('pointercancel', (e) => {
+      if (!dragging || e.pointerId !== pointerId) return;
+      dragging = false;
+      pointerId = null;
+      updateCursor();
+    });
+    img.addEventListener('lostpointercapture', () => {
+      if (!dragging) return;
+      dragging = false;
+      pointerId = null;
+      updateCursor();
+    });
+    // 点击图片不再关闭灯箱（缩放由 pointerup 判定）
+    img.addEventListener('click', (e) => { e.stopPropagation(); });
+
+    // 滚轮以光标为锚点连续缩放
+    stage.addEventListener('wheel', (e) => {
+      if (!loaded) return;
+      e.preventDefault();
+      // deltaMode: 0=像素, 1=行, 2=页；归一化后再套用同一系数
+      const unit = e.deltaMode === 1 ? 33 : (e.deltaMode === 2 ? stage.clientHeight : 1);
+      const r = stage.getBoundingClientRect();
+      zoomAt(scale * Math.exp(-e.deltaY * unit * 0.0015), e.clientX - r.left, e.clientY - r.top);
+    }, { passive: false });
+
     stage.addEventListener('click', (e) => { if (e.target === stage) close(); });
+    ctrl.addEventListener('click', (e) => e.stopPropagation());
+    lb.querySelector('.ldp-lb-x').addEventListener('click', close);
+    lb.querySelector('.ldp-lb-reset').addEventListener('click', (e) => {
+      e.stopPropagation();
+      reset();
+    });
+    lb.querySelector('.ldp-lb-zoom-out').addEventListener('click', (e) => {
+      e.stopPropagation();
+      zoomCenter(1 / 1.25);
+    });
+    lb.querySelector('.ldp-lb-zoom-in').addEventListener('click', (e) => {
+      e.stopPropagation();
+      zoomCenter(1.25);
+    });
+    pctEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const m = metrics();
+      zoomAt(1, m.padX + m.w / 2, m.padY + m.h / 2);
+    });
+
     document.addEventListener('keydown', onKey);
     document.body.appendChild(lb);
+
+    // 缩放依赖 naturalWidth/naturalHeight，加载完成后才启用控件
+    img.addEventListener('load', onLoaded);
+    img.addEventListener('error', () => { ctrl.hidden = true; img.style.visibility = 'visible'; });
+    img.src = src;
+    if (img.complete && img.naturalWidth) onLoaded();
   }
 
   function resolveOriginalSrc(imgEl) {
