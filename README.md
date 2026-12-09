@@ -5,7 +5,7 @@
 > 在 LINUX DO 列表页点击标题即可弹窗预览整帖，楼中楼展示、点赞、回复、收藏、Boost、投票、原图灯箱、公式与表情一应俱全；支持智能定位（首次从头、已读跳未读、通知直达指定楼层），定位场景按需双向分片加载，向上翻时零跳动，底部固定工具栏，并按真实阅读节奏上报已读进度——无需离开列表页，也无需反复返回。
 
 [![](https://img.shields.io/badge/github-repo-blue?logo=github)](https://github.com/fashionzzZ/linuxdo-read-script)
-![version](https://img.shields.io/badge/version-2.1.0-blue)
+![version](https://img.shields.io/badge/version-2.1.1-blue)
 ![platform](https://img.shields.io/badge/platform-Tampermonkey%20%7C%20Violentmonkey-orange)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -30,7 +30,7 @@
 - **整帖收藏 / 取消收藏**：调用 Discourse 书签接口。
 - **投票**：支持任意楼层中的 `regular` 单选投票和 `multiple` 多选投票；结果可见时展示票数与比例，并支持提交、更新和撤销投票。
 - **原图灯箱**：点击正文图片以原图地址（外层 `a.lightbox` 的 `href`）打开灯箱；支持缩放（相对原图尺寸 25%–300%）——滚轮以光标为锚点连续缩放，单击图片在「适应窗口 / 100%」间切换（小图直接到 200%），放大后可拖拽平移；底部浮动控件可缩小、放大、点击百分比回到 100%、重置为适应窗口。点空白、按 Esc、点右上角 × 关闭。
-- **模糊剧透**：弹窗内识别 L 站原始 `.spoiler` 内容，默认模糊显示；点击后展开，再次点击普通区域可重新隐藏，剧透内的图片、视频和链接仍可正常操作。
+- **模糊剧透**：弹窗内识别 L 站原始 `.spoiler` 内容，默认模糊显示；点击后展开，再次点击普通区域可重新隐藏，剧透内的隐藏详细信息、图片、视频和链接仍可正常操作。
 - **视频播放**：支持 Discourse 视频占位符，点击封面后在弹窗内生成原生播放器。
 - **数学公式**：在弹窗内调用 KaTeX 渲染 Discourse 公式内容，优先复用站点资源，失败时回退到 CDN。
 - **表情选择器**：支持分组、搜索、最近使用，可在回复框和 Boost 输入框中插入 `:emoji:`。

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LinuxDo 增强阅读
 // @namespace    https://linux.do/
-// @version      2.1.0
+// @version      2.1.1
 // @license      MIT
 // @description  在 LINUX DO 列表页点击标题即可弹窗预览整帖，楼中楼展示、点赞、回复、收藏、原图灯箱一应俱全，并按真实阅读节奏上报已读进度——无需离开列表页，也无需反复返回。
 // @author       Fashion
@@ -274,6 +274,7 @@
       filter:blur(8px)!important;-webkit-filter:blur(8px)!important;
       user-select:none;}
     .ldp-content .ldp-spoiler.ldp-spoiler-expanded{cursor:default;}
+    .ldp-content summary{cursor:pointer;}
     .ldp-content pre{overflow:auto;background:var(--primary-very-low,#f6f6f6);
       padding:10px;border-radius:6px;}
     .ldp-content .ldp-poll{display:grid;gap:10px;margin:12px 0;padding:12px;
@@ -537,6 +538,37 @@
     spoiler.setAttribute('aria-expanded', String(!blurred));
     spoiler.style.setProperty('filter', blurred ? 'blur(8px)' : 'none', 'important');
     spoiler.style.setProperty('-webkit-filter', blurred ? 'blur(8px)' : 'none', 'important');
+  }
+
+  const SPOILER_INTERACTIVE_SEL =
+    'a, button, input, select, textarea, label, summary, audio, video, img, iframe, .video-placeholder-container[data-video-src]';
+
+  function findOutermostBlurredSpoiler(start) {
+    let cur = start;
+    let blurred = null;
+    while (cur) {
+      if (cur.classList.contains('ldp-spoiler-blurred')) blurred = cur;
+      cur = cur.parentElement ? cur.parentElement.closest('.ldp-spoiler') : null;
+    }
+    return blurred;
+  }
+
+  function isSpoilerInteractiveTarget(target, spoiler) {
+    const el = target && target.closest ? target : target && target.parentElement;
+    if (!el) return false;
+    if (el.closest(SPOILER_INTERACTIVE_SEL)) return true;
+    const nestedContainer = el.closest('details, .ldp-poll');
+    if (nestedContainer && nestedContainer !== spoiler && spoiler.contains(nestedContainer)) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasSpoilerTextSelection(spoiler) {
+    const sel = window.getSelection && window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString()) return false;
+    return (sel.anchorNode && spoiler.contains(sel.anchorNode))
+      || (sel.focusNode && spoiler.contains(sel.focusNode));
   }
 
   function prepareSpoilers(root) {
@@ -3098,18 +3130,22 @@
   function bindActions(modal, ctx) {
     modal.addEventListener('click', async (e) => {
       const spoiler = e.target.closest('.ldp-spoiler');
-      if (spoiler && spoiler.classList.contains('ldp-spoiler-blurred')) {
-        e.preventDefault();
-        e.stopPropagation();
-        setSpoilerState(spoiler, false);
-        return;
-      }
-      if (spoiler && spoiler.classList.contains('ldp-spoiler-expanded')
-          && !e.target.closest('a, button, input, video, img')) {
-        e.preventDefault();
-        e.stopPropagation();
-        setSpoilerState(spoiler, true);
-        return;
+      if (spoiler) {
+        const blurredSpoiler = findOutermostBlurredSpoiler(spoiler);
+        if (blurredSpoiler) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSpoilerState(blurredSpoiler, false);
+          return;
+        }
+        if (spoiler.classList.contains('ldp-spoiler-expanded')
+            && !isSpoilerInteractiveTarget(e.target, spoiler)
+            && !hasSpoilerTextSelection(spoiler)) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSpoilerState(spoiler, true);
+          return;
+        }
       }
       const videoPlaceholder = e.target.closest('.video-placeholder-container[data-video-src]');
       if (videoPlaceholder && !videoPlaceholder.querySelector('video')) {
@@ -3382,8 +3418,15 @@
     modal.addEventListener('keydown', (e) => {
       const spoiler = e.target.closest('.ldp-spoiler');
       if (!spoiler || (e.key !== 'Enter' && e.key !== ' ')) return;
+      const blurredSpoiler = findOutermostBlurredSpoiler(spoiler);
+      if (blurredSpoiler) {
+        e.preventDefault();
+        setSpoilerState(blurredSpoiler, false);
+        return;
+      }
+      if (e.target !== spoiler) return;
       e.preventDefault();
-      spoiler.click();
+      setSpoilerState(spoiler, true);
     });
 
     // hover ♥ 展开表情选择面板；移出 ♥ / 面板后延迟关闭（留出移入面板的桥接时间）
