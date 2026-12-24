@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LinuxDo 增强阅读
 // @namespace    https://linux.do/
-// @version      2.1.1
+// @version      2.2.0
 // @license      MIT
 // @description  在 LINUX DO 列表页点击标题即可弹窗预览整帖，楼中楼展示、点赞、回复、收藏、原图灯箱一应俱全，并按真实阅读节奏上报已读进度——无需离开列表页，也无需反复返回。
 // @author       Fashion
@@ -19,12 +19,14 @@
   const READ_THRESHOLD = 1500;
   const FLUSH_INTERVAL = 5000;
   let ME_USERNAME = null;
+  let meLoadingPromise = null;
+  let rateLimitedUntil = 0;
 
-  // --- 嵌套树 API 状态管理 ---
-  const idToPost = new Map();     // postId → post 数据（混合索引）
-  let nestedTreeRoots = [];       // 顶层回复数组
-  let nestedHasMoreRoots = false; // 是否有更多顶层回复
-  let nestedRootsPage = 0;        // 当前已加载的分页号
+  // --- 未登录话题短期内存缓存（LRU + TTL）& 会话内已读记录 ---
+  const ANON_NESTED_CACHE_MAX = 20;
+  const ANON_NESTED_CACHE_TTL = 60000;
+  const anonNestedCache = new Map();
+  const sessionReadTopics = new Set();
 
   const MENU_PANEL_SEL = '.menu-panel, .user-menu, .quick-access-panel, .notifications';
   const SEARCH_SEL = '.search-results, .fps-result, .search-menu, .search-menu-container, .search-result-topic';
@@ -248,6 +250,7 @@
     .ldp-time{font-size:12px;opacity:.55;}
     .ldp-floor{font-size:12px;opacity:.5;margin-left:auto;
       padding-left:8px;white-space:nowrap;}
+    .ldp-content{contain:style;}
     .ldp-content img{max-width:100%;height:auto;cursor:zoom-in;border-radius:4px;}
     .ldp-content .ldp-deleted{color:var(--primary-medium,#888);}
     .ldp-content .video-placeholder-container{max-width:100%;overflow:hidden;border-radius:6px;}
@@ -505,6 +508,22 @@
     .ldp-emoji-item img{width:24px;height:24px;display:block;}
     .ldp-emoji-empty{grid-column:1/-1;text-align:center;padding:20px 0;
       color:var(--primary-medium,#999);font-size:12px;}
+
+    /* 错误态与 429 限流提示 */
+    .ldp-error{padding:40px 24px;text-align:center;color:var(--primary,#222);}
+    .ldp-error-title{font-size:16px;font-weight:700;margin:0 0 8px;color:var(--danger,#cc4b4b);}
+    .ldp-error-tip{font-size:13px;color:var(--primary-medium,#666);margin:6px 0 0;line-height:1.6;}
+    .ldp-error-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-top:18px;}
+    .ldp-error-btn{display:inline-flex;align-items:center;justify-content:center;
+      padding:7px 16px;border-radius:6px;border:1px solid var(--primary-low,#ccc);
+      background:var(--secondary,#fff);color:var(--primary,#222);font:inherit;
+      font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;}
+    .ldp-error-btn:hover{background:var(--primary-very-low,#f2f2f2);}
+    .ldp-error-btn:disabled{opacity:.55;cursor:default;}
+    .ldp-error-btn-primary{border-color:var(--tertiary,#08c);background:var(--tertiary,#08c);color:#fff;}
+    .ldp-error-btn-primary:hover{filter:brightness(1.06);background:var(--tertiary,#08c);}
+    .ldp-overlay a.ldp-error-btn:visited{color:inherit;}
+    .ldp-overlay a.ldp-error-btn-primary:visited{color:#fff;}
   `;
   document.head.appendChild(style);
 
@@ -615,12 +634,151 @@
   const csrfToken = () =>
       (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
 
-  async function fetchJSON(url) {
-    const res = await fetch(url, {
-      credentials: 'include', headers: { 'Accept': 'application/json' },
+  function isAbortError(err) {
+    return !!(err && err.name === 'AbortError');
+  }
+
+  function createAbortError() {
+    const err = new Error('The operation was aborted.');
+    err.name = 'AbortError';
+    return err;
+  }
+
+  function parseRetryAfterMs(res) {
+    const raw = res?.headers?.get?.('Retry-After');
+    if (!raw) return 0;
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) return Math.ceil(secs * 1000);
+    const ts = Date.parse(raw);
+    return Number.isFinite(ts) ? Math.max(0, ts - Date.now()) : 0;
+  }
+
+  function createHttpError(res, message) {
+    const err = new Error(message || ('HTTP ' + res.status));
+    err.status = res.status;
+    if (res.status === 429) {
+      const retryAfterMs = parseRetryAfterMs(res);
+      err.retryAfterMs = retryAfterMs;
+      rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + Math.max(retryAfterMs, 15000));
+    }
+    return err;
+  }
+
+  function abortableSleep(ms, signal) {
+    if (signal?.aborted) return Promise.reject(createAbortError());
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(createAbortError());
+      };
+      const timer = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
     });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.json();
+  }
+
+  function createTaskQueue(maxConcurrency = 2, minIntervalMs = 150) {
+    let active = 0;
+    let lastStart = 0;
+    const queue = [];
+
+    const drain = () => {
+      while (active < maxConcurrency && queue.length > 0) {
+        const item = queue.shift();
+        if (item.signal?.aborted) {
+          item.reject(createAbortError());
+          continue;
+        }
+        active++;
+        const now = Date.now();
+        const startAt = Math.max(now, lastStart + minIntervalMs);
+        lastStart = startAt;
+        const wait = startAt - now;
+        const runNow = () => {
+          if (item.signal?.aborted) {
+            active--;
+            item.reject(createAbortError());
+            drain();
+            return;
+          }
+          Promise.resolve()
+              .then(item.task)
+              .then(item.resolve, item.reject)
+              .finally(() => {
+                active--;
+                drain();
+              });
+        };
+        if (wait > 0) setTimeout(runNow, wait);
+        else runNow();
+      }
+    };
+
+    return {
+      add(task, signal) {
+        return new Promise((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(createAbortError());
+            return;
+          }
+          queue.push({ task, signal, resolve, reject });
+          drain();
+        });
+      },
+      clear() {
+        while (queue.length) {
+          queue.shift().reject(createAbortError());
+        }
+      },
+    };
+  }
+
+  function getAnonNestedCache(topicId) {
+    const key = String(topicId);
+    const entry = anonNestedCache.get(key);
+    if (!entry) return null;
+    if (Date.now() >= entry.expiresAt) {
+      anonNestedCache.delete(key);
+      return null;
+    }
+    anonNestedCache.delete(key);
+    anonNestedCache.set(key, entry);
+    return entry.data;
+  }
+
+  function setAnonNestedCache(topicId, data) {
+    if (!data) return;
+    const key = String(topicId);
+    anonNestedCache.delete(key);
+    anonNestedCache.set(key, { data, expiresAt: Date.now() + ANON_NESTED_CACHE_TTL });
+    while (anonNestedCache.size > ANON_NESTED_CACHE_MAX) {
+      const oldestKey = anonNestedCache.keys().next().value;
+      anonNestedCache.delete(oldestKey);
+    }
+  }
+
+  async function fetchJSON(url, options = {}) {
+    const { signal, headers, cache, retryOn429 = true } = options || {};
+    const fetchOpt = {
+      credentials: 'include',
+      headers: Object.assign({ 'Accept': 'application/json' }, headers || {}),
+    };
+    if (signal) fetchOpt.signal = signal;
+    if (cache) fetchOpt.cache = cache;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(url, fetchOpt);
+      if (res.ok) return res.json();
+      const err = createHttpError(res);
+      if (res.status === 429 && retryOn429 && attempt === 0 && (err.retryAfterMs || 0) <= 3000) {
+        await abortableSleep(err.retryAfterMs > 0 ? err.retryAfterMs : 1200, signal);
+        continue;
+      }
+      throw err;
+    }
+    throw new Error('HTTP 429');
   }
 
   async function apiSend(url, method, params, extraHeaders) {
@@ -664,18 +822,80 @@
         const candidate = errors.join(' ') || data.error || data.message;
         if (typeof candidate === 'string' && candidate.trim()) message = candidate.trim();
       } catch (e) { /* keep the HTTP fallback when the response is not JSON */ }
-      throw new Error(message);
+      throw createHttpError(res, message);
     }
     return res.json().catch(() => ({}));
   }
 
-  async function ensureMe() {
-    if (ME_USERNAME !== null) return ME_USERNAME;
+  /**
+   * 优先从 Discourse 页面运行时与 SSR 标记零请求识别登录态，
+   * 避免未登录用户额外请求 /session/current.json（通常返回 404）消耗限流配额。
+   */
+  function detectPageUser() {
     try {
-      const s = await fetchJSON(`${BASE}/session/current.json`);
-      ME_USERNAME = (s.current_user && s.current_user.username) || '';
-    } catch (e) { ME_USERNAME = ''; }
-    return ME_USERNAME;
+      const cu = window.Discourse?.User?.current?.();
+      if (cu && typeof cu.username === 'string' && cu.username) {
+        return { known: true, username: cu.username };
+      }
+    } catch (e) {}
+
+    const htmlCls = document.documentElement?.classList;
+    const bodyCls = document.body?.classList;
+    if (
+      htmlCls?.contains('anon') ||
+      bodyCls?.contains('anon') ||
+      bodyCls?.contains('not-logged-in')
+    ) {
+      return { known: true, username: '' };
+    }
+
+    try {
+      const preloadedEl = document.getElementById('data-preloaded');
+      const raw = preloadedEl?.dataset?.preloaded;
+      if (raw) {
+        const preloaded = JSON.parse(raw);
+        if (Object.prototype.hasOwnProperty.call(preloaded, 'currentUser')) {
+          const cu = typeof preloaded.currentUser === 'string'
+              ? JSON.parse(preloaded.currentUser)
+              : preloaded.currentUser;
+          return { known: true, username: (cu && cu.username) || '' };
+        }
+        if (document.querySelector('.login-button, header .sign-up-button')) {
+          return { known: true, username: '' };
+        }
+      }
+    } catch (e) {}
+
+    return { known: false, username: '' };
+  }
+
+  async function ensureMe(signal) {
+    if (ME_USERNAME !== null) return ME_USERNAME;
+    const detected = detectPageUser();
+    if (detected.known) {
+      ME_USERNAME = detected.username;
+      return ME_USERNAME;
+    }
+    if (!meLoadingPromise) {
+      meLoadingPromise = fetchJSON(`${BASE}/session/current.json`, { retryOn429: false })
+          .then((s) => {
+            ME_USERNAME = (s && s.current_user && s.current_user.username) || '';
+            return ME_USERNAME;
+          })
+          .catch((e) => {
+            if (!isAbortError(e)) ME_USERNAME = '';
+            return '';
+          })
+          .finally(() => { meLoadingPromise = null; });
+    }
+    if (!signal) return meLoadingPromise;
+    if (signal.aborted) throw createAbortError();
+    return Promise.race([
+      meLoadingPromise,
+      new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(createAbortError()), { once: true });
+      }),
+    ]);
   }
 
   /* ============ 2.5 嵌套树 API 封装 ============ */
@@ -683,12 +903,13 @@
    * fetchNestedTree：获取话题的嵌套树形结构（权威树 API）。
    * @param {number} topicId - 话题 ID
    * @param {number} page - 分页号（0 表示第一页）
+   * @param {AbortSignal} [signal] - 可选取消信号
    * @returns {Promise<{roots: Array, has_more_roots: boolean, page: number, topic: object, opPost: object}>}
    */
-  async function fetchNestedTree(topicId, page = 0) {
+  async function fetchNestedTree(topicId, page = 0, signal) {
     let url = `${BASE}/n/-/${topicId}.json?sort=old`;
     if (page > 0) url += `&page=${page}`;
-    return await fetchJSON(url);
+    return await fetchJSON(url, { signal });
   }
 
   function standardTopicToNestedTree(data) {
@@ -725,11 +946,13 @@
    * fetchNestedChildren：获取指定帖子的所有直接回复（用于"展示更多"按钮）。
    * @param {number} topicId - 话题 ID
    * @param {number} postNumber - 帖子楼号
+   * @param {number} [page=0] - 分页号
+   * @param {AbortSignal} [signal] - 可选取消信号
    * @returns {Promise<{children: Array, has_more: boolean, page: number}>}
    */
-  async function fetchNestedChildren(topicId, postNumber, page = 0) {
+  async function fetchNestedChildren(topicId, postNumber, page = 0, signal) {
     const url = `${BASE}/n/-/${topicId}/children/${postNumber}.json?sort=old&page=${page}&depth=1`;
-    return await fetchJSON(url);
+    return await fetchJSON(url, { signal });
   }
 
   /**
@@ -737,13 +960,14 @@
    * children API 会同时携带每条直接回复当前可用的下级 children，后续定位时
    * 再沿目标祖先链逐层补全，因此无需一次请求无限深度的整棵树。
    */
-  async function fetchAllNestedChildren(topicId, postNumber) {
+  async function fetchAllNestedChildren(topicId, postNumber, signal) {
     const children = [];
     const seenIds = new Set();
     let page = 0;
 
     for (let guard = 0; guard < 100; guard++) {
-      const response = await fetchNestedChildren(topicId, postNumber, page);
+      if (signal?.aborted) throw createAbortError();
+      const response = await fetchNestedChildren(topicId, postNumber, page, signal);
       const batch = Array.isArray(response.children) ? response.children : [];
       let added = 0;
       batch.forEach((post) => {
@@ -764,15 +988,16 @@
   }
 
   /**
-   * indexTree：递归将嵌套树数据索引到 idToPost Map。
+   * indexTree：递归将嵌套树数据索引到 ctx.idToPost Map。
    * @param {Array} posts - 帖子数组（可能包含 children）
+   * @param {object} ctx - 当前弹窗上下文
    */
-  function indexTree(posts) {
-    if (!posts || !posts.length) return;
+  function indexTree(posts, ctx) {
+    if (!posts || !posts.length || !ctx?.idToPost) return;
     posts.forEach(post => {
-      idToPost.set(post.id, post);
+      ctx.idToPost.set(post.id, post);
       if (post.children && post.children.length > 0) {
-        indexTree(post.children);
+        indexTree(post.children, ctx);
       }
     });
   }
@@ -911,6 +1136,19 @@
     return emojiDataLoading;
   }
 
+  let openEmojiPanelState = null;
+
+  function closeEmojiPanel() {
+    const current = openEmojiPanelState;
+    if (!current) return;
+    openEmojiPanelState = null;
+    if (current.closerTimer) clearTimeout(current.closerTimer);
+    if (current.focusTimer) clearTimeout(current.focusTimer);
+    if (current.closer) document.removeEventListener('mousedown', current.closer, true);
+    if (current.panel && current.panel.parentNode) current.panel.remove();
+    if (current.triggerBtn) current.triggerBtn._ldpEmojiPanel = null;
+  }
+
   function buildEmojiPanel(onPick) {
     const panel = document.createElement('div');
     panel.className = 'ldp-emoji-panel';
@@ -929,6 +1167,29 @@
     panel.appendChild(grid);
     let currentGroup = 'recent';
     let allGroups = null;
+
+    // 统一在网格与标签容器上做事件委托，避免为数百个表情逐个绑定监听器
+    grid.addEventListener('click', (e) => {
+      const btn = e.target.closest('.ldp-emoji-item');
+      if (!btn || !grid.contains(btn)) return;
+      const name = btn.dataset.emojiName;
+      if (!name) return;
+      e.preventDefault();
+      e.stopPropagation();
+      addRecentEmoji(name);
+      onPick(':' + name + ':');
+    });
+    tabsWrap.addEventListener('click', (e) => {
+      const tab = e.target.closest('.ldp-emoji-tab');
+      if (!tab || !tabsWrap.contains(tab)) return;
+      const groupKey = tab.dataset.group;
+      if (!groupKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      searchInput.value = '';
+      switchTab(groupKey);
+    });
+
     function renderGrid(names, groupKey) {
       grid.innerHTML = '';
       if (!names || !names.length) {
@@ -939,10 +1200,11 @@
       const frag = document.createDocumentFragment();
       for (const name of names) {
         const btn = document.createElement('button');
+        btn.type = 'button';
         btn.className = 'ldp-emoji-item';
+        btn.dataset.emojiName = name;
         btn.title = ':' + name + ':';
-        btn.innerHTML = `<img src="${emojiUrl(name)}" alt="${esc(name)}" loading="lazy">`;
-        btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); addRecentEmoji(name); onPick(':' + name + ':'); });
+        btn.innerHTML = `<img src="${emojiUrl(name)}" alt="${esc(name)}" loading="lazy" decoding="async">`;
         frag.appendChild(btn);
       }
       grid.appendChild(frag);
@@ -959,21 +1221,10 @@
       if (!q) { switchTab(currentGroup); return; }
       tabsWrap.querySelectorAll('.ldp-emoji-tab').forEach(t => t.classList.remove('active'));
       const results = [];
-      for (const [gk, names] of Object.entries(allGroups)) {
-        for (const n of names) { if (n.toLowerCase().includes(q)) results.push({ name: n, group: gk }); }
+      for (const names of Object.values(allGroups)) {
+        for (const n of names) { if (n.toLowerCase().includes(q)) results.push(n); }
       }
-      grid.innerHTML = '';
-      if (!results.length) { grid.innerHTML = '<div class="ldp-emoji-empty">\u6CA1\u6709\u627E\u5230\u8868\u60C5</div>'; return; }
-      const frag = document.createDocumentFragment();
-      for (const r of results) {
-        const btn = document.createElement('button');
-        btn.className = 'ldp-emoji-item';
-        btn.title = ':' + r.name + ':';
-        btn.innerHTML = `<img src="${emojiUrl(r.name)}" alt="${esc(r.name)}" loading="lazy">`;
-        btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); addRecentEmoji(r.name); onPick(':' + r.name + ':'); });
-        frag.appendChild(btn);
-      }
-      grid.appendChild(frag);
+      renderGrid(results, 'search');
     }
     grid.innerHTML = '<div class="ldp-emoji-empty">\u52A0\u8F7D\u4E2D\u2026</div>';
     fetchEmojiData().then(groups => {
@@ -987,8 +1238,10 @@
         tabList.push({ key: gKey, label: gKey, first: groups[gKey][0] });
       }
       tabsWrap.innerHTML = '';
+      const tabFrag = document.createDocumentFragment();
       for (const g of tabList) {
         const tab = document.createElement('button');
+        tab.type = 'button';
         tab.className = 'ldp-emoji-tab' + (g.key === 'recent' ? ' active' : '');
         tab.dataset.group = g.key;
         tab.title = g.label;
@@ -997,9 +1250,9 @@
         img.alt = g.label;
         img.loading = 'lazy';
         tab.appendChild(img);
-        tab.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); searchInput.value = ''; switchTab(g.key); });
-        tabsWrap.appendChild(tab);
+        tabFrag.appendChild(tab);
       }
+      tabsWrap.appendChild(tabFrag);
       switchTab('recent');
     }).catch(() => { grid.innerHTML = '<div class="ldp-emoji-empty">\u8868\u60C5\u52A0\u8F7D\u5931\u8D25</div>'; });
     let searchTimer = null;
@@ -1008,8 +1261,11 @@
   }
 
   function toggleEmojiPanel(triggerBtn, inputEl) {
-    const existing = triggerBtn._ldpEmojiPanel;
-    if (existing && existing.parentNode) { existing.remove(); triggerBtn._ldpEmojiPanel = null; return; }
+    if (openEmojiPanelState && openEmojiPanelState.triggerBtn === triggerBtn) {
+      closeEmojiPanel();
+      return;
+    }
+    closeEmojiPanel();
     const panel = buildEmojiPanel((code) => {
       if (inputEl.tagName === 'TEXTAREA' || inputEl.tagName === 'INPUT') {
         const start = inputEl.selectionStart || 0;
@@ -1024,13 +1280,14 @@
         inputEl.selectionStart = inputEl.selectionEnd = start + insertion.length;
         inputEl.focus();
       }
-      panel.remove();
-      triggerBtn._ldpEmojiPanel = null;
+      closeEmojiPanel();
     });
     // Use fixed positioning so the panel isn't clipped by overflow:hidden ancestors
     panel.style.position = 'fixed';
     document.body.appendChild(panel);
     triggerBtn._ldpEmojiPanel = panel;
+    const state = { triggerBtn, panel, closer: null, closerTimer: null, focusTimer: null };
+    openEmojiPanelState = state;
     const panelW = 320, panelH = 360, gap = 6;
     const btnRect = triggerBtn.getBoundingClientRect();
     // Find the modal container to constrain within it
@@ -1053,12 +1310,23 @@
     if (left + panelW > bounds.right) left = bounds.right - panelW;
     panel.style.top = top + 'px';
     panel.style.left = left + 'px';
-    setTimeout(() => {
-      const closer = (e) => { if (panel.contains(e.target) || e.target === triggerBtn) return; panel.remove(); triggerBtn._ldpEmojiPanel = null; document.removeEventListener('mousedown', closer, true); };
+    state.closerTimer = setTimeout(() => {
+      state.closerTimer = null;
+      if (openEmojiPanelState !== state) return;
+      const closer = (e) => {
+        if (panel.contains(e.target) || e.target === triggerBtn) return;
+        closeEmojiPanel();
+      };
+      state.closer = closer;
       document.addEventListener('mousedown', closer, true);
     }, 0);
     const si = panel.querySelector('.ldp-emoji-search input');
-    if (si) setTimeout(() => si.focus(), 50);
+    if (si) {
+      state.focusTimer = setTimeout(() => {
+        state.focusTimer = null;
+        if (openEmojiPanelState === state) si.focus();
+      }, 50);
+    }
   }
 
   /* ============ 2.6 Boosts 气泡渲染辅助 ============ */
@@ -1124,6 +1392,23 @@
     });
   }
 
+  /**
+   * 仅在自定义 emoji 映射尚未就绪时安排一次整弹窗级别的 URL 回填，
+   * 避免每渲染一楼就创建一个 Promise 微任务并重复扫描 DOM。
+   */
+  function scheduleEmojiUrlRefresh(ctx) {
+    if (emojiDataCache) return;
+    if (!ctx || ctx._emojiRefreshScheduled) return;
+    ctx._emojiRefreshScheduled = true;
+    fetchEmojiData().then(() => {
+      if (ctx.signal?.aborted) return;
+      const root = ctx.scrollRoot;
+      if (root && root.isConnected) refreshEmojiUrls(root);
+    }).catch(() => {
+      ctx._emojiRefreshScheduled = false;
+    });
+  }
+
   /** 切换反应后，只刷新该楼层的聚合条与点赞按钮，不重建整个节点 */
   function updatePostReactions(postNode, p) {
     const html = renderReactions(p);
@@ -1140,7 +1425,11 @@
     } else if (bar) {
       bar.remove();
     }
-    refreshEmojiUrls(postNode);
+    if (!emojiDataCache) {
+      fetchEmojiData().then(() => {
+        if (postNode.isConnected) refreshEmojiUrls(postNode);
+      }).catch(() => {});
+    }
     const likeBtn = postNode.querySelector('.ldp-like');
     if (likeBtn) {
       const { canAct } = likeInfo(p);
@@ -1197,7 +1486,11 @@
     panel.className = 'ldp-reaction-panel';
     panel.innerHTML = reactionPanelHtml(post, ctx.validReactions);
     placePanel(panel, triggerBtn);
-    refreshEmojiUrls(panel);
+    if (!emojiDataCache) {
+      fetchEmojiData().then(() => {
+        if (panel.isConnected) refreshEmojiUrls(panel);
+      }).catch(() => {});
+    }
     triggerBtn._ldpReactionPanel = panel;
     openReactionTrigger = triggerBtn;
 
@@ -1211,7 +1504,11 @@
       const target = await toggleReaction(postNode, ctx, opt.getAttribute('data-reaction'), opt);
       if (target) {
         panel.innerHTML = reactionPanelHtml(target, ctx.validReactions);
-        refreshEmojiUrls(panel);
+        if (!emojiDataCache) {
+          fetchEmojiData().then(() => {
+            if (panel.isConnected) refreshEmojiUrls(panel);
+          }).catch(() => {});
+        }
       }
     });
 
@@ -1237,7 +1534,7 @@
       const target = post || updated;
       if (post) Object.assign(post, updated);
       if (ctx.postMap) ctx.postMap.set(postNumber, target);
-      idToPost.set(Number(postId), target);
+      ctx.idToPost?.set(Number(postId), target);
       updatePostReactions(postNode, target);
       return target;
     } catch (err) {
@@ -1288,6 +1585,7 @@
   }
 
   /* ============ 2.7 用户资料卡 ============ */
+  const USER_CARD_CACHE_MAX = 100;
   const userCardCache = new Map();
   let CURRENT_USER_CARD = null;
 
@@ -1329,30 +1627,38 @@
   }
 
   function loadUserCard(username) {
-    if (!userCardCache.has(username)) {
-      const request = fetchJSON(`${BASE}/u/${encodeURIComponent(username)}/card.json`)
-          .then((data) => {
-            const user = data && (data.user || data);
-            if (!user || typeof user !== 'object') throw new Error('用户资料为空');
-            if (data && data.user) {
-              if ((!Array.isArray(user.user_badges) || !user.user_badges.length)
-                  && Array.isArray(data.user_badges)) {
-                user.user_badges = data.user_badges;
-              }
-              if ((!Array.isArray(user.badges) || !user.badges.length)
-                  && Array.isArray(data.badges)) {
-                user.badges = data.badges;
-              }
-            }
-            return user;
-          })
-          .catch((err) => {
-            userCardCache.delete(username);
-            throw err;
-          });
-      userCardCache.set(username, request);
+    if (userCardCache.has(username)) {
+      const cached = userCardCache.get(username);
+      userCardCache.delete(username);
+      userCardCache.set(username, cached);
+      return cached;
     }
-    return userCardCache.get(username);
+    const request = fetchJSON(`${BASE}/u/${encodeURIComponent(username)}/card.json`)
+        .then((data) => {
+          const user = data && (data.user || data);
+          if (!user || typeof user !== 'object') throw new Error('用户资料为空');
+          if (data && data.user) {
+            if ((!Array.isArray(user.user_badges) || !user.user_badges.length)
+                && Array.isArray(data.user_badges)) {
+              user.user_badges = data.user_badges;
+            }
+            if ((!Array.isArray(user.badges) || !user.badges.length)
+                && Array.isArray(data.badges)) {
+              user.badges = data.badges;
+            }
+          }
+          return user;
+        })
+        .catch((err) => {
+          userCardCache.delete(username);
+          throw err;
+        });
+    userCardCache.set(username, request);
+    while (userCardCache.size > USER_CARD_CACHE_MAX) {
+      const oldest = userCardCache.keys().next().value;
+      userCardCache.delete(oldest);
+    }
+    return request;
   }
 
   function collectUserCardBadges(data) {
@@ -1791,23 +2097,40 @@
     let startY = 0;
     let panStartX = 0;
     let panStartY = 0;
+    let stageMetrics = null;
+    let appliedWidth = -1;
+    let appliedHeight = -1;
+    let appliedPct = '';
+    let appliedCursor = '';
 
-    // stage 内容区（不含 padding）尺寸与内边距
-    function metrics() {
+    // 缓存 stage 内容区（不含 padding）尺寸与坐标，避免拖拽/滚轮热路径反复触发 getComputedStyle / 回流
+    function measureStage() {
       const cs = getComputedStyle(stage);
+      const rect = stage.getBoundingClientRect();
       const padX = parseFloat(cs.paddingLeft) || 0;
       const padY = parseFloat(cs.paddingTop) || 0;
-      return {
+      stageMetrics = {
+        left: rect.left,
+        top: rect.top,
         padX,
         padY,
         w: Math.max(0, stage.clientWidth - padX - (parseFloat(cs.paddingRight) || 0)),
         h: Math.max(0, stage.clientHeight - padY - (parseFloat(cs.paddingBottom) || 0)),
       };
+      return stageMetrics;
+    }
+
+    function metrics() {
+      return stageMetrics || measureStage();
     }
 
     function updateCursor() {
-      stage.style.cursor = dragging ? 'grabbing'
+      const next = dragging ? 'grabbing'
         : (scale <= fitScale + EPS ? 'zoom-in' : 'zoom-out');
+      if (next !== appliedCursor) {
+        appliedCursor = next;
+        stage.style.cursor = next;
+      }
     }
 
     function apply() {
@@ -1832,10 +2155,19 @@
         ty = clamp((m.h - h) / 2 + panY, m.h - h, 0);
         panY = ty - (m.h - h) / 2;
       }
-      img.style.width = w + 'px';
-      img.style.height = h + 'px';
-      img.style.transform = `translate(${m.padX + tx}px, ${m.padY + ty}px)`;
-      pctEl.textContent = Math.round(scale * 100) + '%';
+      // 仅在缩放尺寸变化时更新 width/height，拖拽平移纯走 translate3d 合成层不触发布局重排
+      if (w !== appliedWidth || h !== appliedHeight) {
+        appliedWidth = w;
+        appliedHeight = h;
+        img.style.width = w + 'px';
+        img.style.height = h + 'px';
+      }
+      img.style.transform = `translate3d(${m.padX + tx}px, ${m.padY + ty}px, 0)`;
+      const nextPct = Math.round(scale * 100) + '%';
+      if (nextPct !== appliedPct) {
+        appliedPct = nextPct;
+        pctEl.textContent = nextPct;
+      }
       updateCursor();
     }
 
@@ -1881,17 +2213,30 @@
     function onLoaded() {
       if (loaded) return;
       loaded = true;
+      measureStage();
       fitScale = fitToStage();
       reset();
       img.style.visibility = 'visible';
       ctrl.hidden = false;
     }
 
+    function onResize() {
+      measureStage();
+      if (loaded) apply();
+    }
+
     function close() {
       lb.remove();
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', onResize);
     }
-    function onKey(e) { if (e.key === 'Escape') close(); }
+    // 捕获阶段截断 Esc，确保先关闭灯箱而不连带关闭底层弹窗
+    function onKey(e) {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      close();
+    }
 
     // 拖拽平移；位移 ≤5px 视为单击
     img.addEventListener('pointerdown', (e) => {
@@ -1930,8 +2275,8 @@
       const target = Math.abs(scale - fitScale) < EPS
         ? (fitScale < 1 ? 1 : 2)
         : fitScale;
-      const r = stage.getBoundingClientRect();
-      zoomAt(target, e.clientX - r.left, e.clientY - r.top);
+      const m = metrics();
+      zoomAt(target, e.clientX - m.left, e.clientY - m.top);
     });
     img.addEventListener('pointercancel', (e) => {
       if (!dragging || e.pointerId !== pointerId) return;
@@ -1952,10 +2297,10 @@
     stage.addEventListener('wheel', (e) => {
       if (!loaded) return;
       e.preventDefault();
+      const m = metrics();
       // deltaMode: 0=像素, 1=行, 2=页；归一化后再套用同一系数
-      const unit = e.deltaMode === 1 ? 33 : (e.deltaMode === 2 ? stage.clientHeight : 1);
-      const r = stage.getBoundingClientRect();
-      zoomAt(scale * Math.exp(-e.deltaY * unit * 0.0015), e.clientX - r.left, e.clientY - r.top);
+      const unit = e.deltaMode === 1 ? 33 : (e.deltaMode === 2 ? (m.h + m.padY * 2) : 1);
+      zoomAt(scale * Math.exp(-e.deltaY * unit * 0.0015), e.clientX - m.left, e.clientY - m.top);
     }, { passive: false });
 
     stage.addEventListener('click', (e) => { if (e.target === stage) close(); });
@@ -1979,8 +2324,10 @@
       zoomAt(1, m.padX + m.w / 2, m.padY + m.h / 2);
     });
 
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', onResize);
     document.body.appendChild(lb);
+    measureStage();
 
     // 缩放依赖 naturalWidth/naturalHeight，加载完成后才启用控件
     img.addEventListener('load', onLoaded);
@@ -2028,104 +2375,226 @@
   }
 
   /* ============ 4. 已读追踪器 ============ */
-  function createReadTracker(topicId, scrollRoot) {
+  function createReadTracker(topicId, scrollRoot, options = {}) {
+    const { getNode = null, onReported = null } = options;
+    let enabled = options.enabled !== false;
+    let disabled = !enabled;
+    let pausedUntil = 0;
+    let consecutiveErrors = 0;
     const dwell = new Map();
     const reported = new Map();
     const visible = new Set();
     let lastTick = Date.now();
     let tickTimer = null, flushTimer = null;
+    let io = null;
+    let running = false;
 
-    const io = new IntersectionObserver((entries) => {
-      entries.forEach((en) => {
-        const pn = +en.target.dataset.postNumber;
-        if (!pn) return;
-        if (en.isIntersecting && en.intersectionRatio >= 0.5) visible.add(pn);
-        else visible.delete(pn);
-      });
-    }, { root: scrollRoot, threshold: [0, 0.5, 1] });
+    const hasUnreportedVisible = () => {
+      for (const pn of visible) {
+        if (!reported.has(pn)) return true;
+      }
+      return false;
+    };
 
-    const tick = () => {
-      const now = Date.now();
-      const delta = now - lastTick;
-      lastTick = now;
-      if (document.visibilityState === 'visible') {
-        visible.forEach((pn) => dwell.set(pn, (dwell.get(pn) || 0) + delta));
+    const hasPendingNewPost = () => {
+      for (const [pn, ms] of dwell) {
+        if (!reported.has(pn) && ms >= READ_THRESHOLD) return true;
+      }
+      return false;
+    };
+
+    const pauseTimers = () => {
+      clearInterval(tickTimer);
+      clearInterval(flushTimer);
+      tickTimer = null;
+      flushTimer = null;
+    };
+
+    const syncTimers = () => {
+      if (!running || disabled || document.visibilityState !== 'visible') {
+        pauseTimers();
+        return;
+      }
+      const needWork = hasUnreportedVisible() || hasPendingNewPost();
+      if (!needWork) {
+        pauseTimers();
+        return;
+      }
+      if (!tickTimer && !flushTimer) lastTick = Date.now();
+      if (!tickTimer) tickTimer = setInterval(tick, 1000);
+      if (!flushTimer) flushTimer = setInterval(flush, FLUSH_INTERVAL);
+    };
+
+    const onVisibilityChange = () => {
+      if (!running || disabled) return;
+      if (document.visibilityState === 'hidden') {
+        tick();
+        pauseTimers();
+      } else {
+        lastTick = Date.now();
+        syncTimers();
       }
     };
 
+    const ensureObserver = () => {
+      if (io || disabled) return io;
+      io = new IntersectionObserver((entries) => {
+        let changed = false;
+        entries.forEach((en) => {
+          const pn = +en.target.dataset.postNumber;
+          if (!pn) return;
+          if (en.isIntersecting && en.intersectionRatio >= 0.5) {
+            if (!visible.has(pn)) {
+              visible.add(pn);
+              changed = true;
+            }
+          } else if (visible.delete(pn)) {
+            changed = true;
+          }
+        });
+        if (changed && running && !disabled) syncTimers();
+      }, { root: scrollRoot, threshold: [0, 0.5, 1] });
+      return io;
+    };
+
+    const shutdown = () => {
+      running = false;
+      pauseTimers();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (io) {
+        io.disconnect();
+        io = null;
+      }
+      visible.clear();
+    };
+
+    const tick = () => {
+      const now = Date.now();
+      const delta = Math.min(Math.max(0, now - lastTick), 5000);
+      lastTick = now;
+      if (disabled || document.visibilityState !== 'visible' || !visible.size) return;
+      visible.forEach((pn) => {
+        if (!reported.has(pn)) dwell.set(pn, (dwell.get(pn) || 0) + delta);
+      });
+    };
+
     const markRead = (pn) => {
-      const node = scrollRoot.querySelector(`.ldp-post[data-post-number="${pn}"]`);
+      const node = getNode
+          ? getNode(pn)
+          : scrollRoot.querySelector(`.ldp-post[data-post-number="${pn}"]`);
       if (node) node.classList.add('ldp-read');
     };
 
     const flush = async () => {
+      if (disabled) return;
+      const now = Date.now();
+      if (now < pausedUntil || now < rateLimitedUntil) return;
+
+      // 仅在存在新的未上报楼层（且停留满 READ_THRESHOLD）时才上报；
+      // 停留在已上报楼层未继续滑动时不上报，并暂停定时器避免空转。
       const params = { topic_id: topicId };
-      let total = 0, any = false;
+      const sentPosts = [];
+      let total = 0;
       dwell.forEach((ms, pn) => {
-        if (ms < READ_THRESHOLD) return;
-        const inc = ms - (reported.get(pn) || 0);
-        if (inc <= 0) return;
-        params[`timings[${pn}]`] = inc;
-        total += inc;
+        if (reported.has(pn) || ms < READ_THRESHOLD) return;
+        params[`timings[${pn}]`] = ms;
+        total += ms;
         reported.set(pn, ms);
-        any = true;
+        sentPosts.push(pn);
       });
-      if (!any) return;
+      if (!sentPosts.length) {
+        if (running) syncTimers();
+        return;
+      }
       params.topic_time = total;
       try {
         await apiSend(`${BASE}/topics/timings`, 'POST', params, { 'X-SILENCE-LOGGER': 'true' });
-        Object.keys(params).forEach((k) => {
-          const m = k.match(/^timings\[(\d+)\]$/);
-          if (m) markRead(+m[1]);
-        });
+        consecutiveErrors = 0;
+        if (onReported) onReported();
+        sentPosts.forEach((pn) => markRead(pn));
+        if (running) syncTimers();
       } catch (e) {
-        Object.keys(params).forEach((k) => {
-          const m = k.match(/^timings\[(\d+)\]$/);
-          if (m) reported.set(+m[1], (reported.get(+m[1]) || 0) - params[k]);
-        });
+        if (e && (e.status === 401 || e.status === 403 || e.status === 404)) {
+          // 未登录或无权上报：立即熔断，避免死循环重试消耗配额
+          disabled = true;
+          shutdown();
+          return;
+        }
+        if (e && e.status === 429) {
+          const waitMs = Math.max(e.retryAfterMs || 0, 30000);
+          pausedUntil = Date.now() + waitMs;
+          rateLimitedUntil = Math.max(rateLimitedUntil, pausedUntil);
+        } else {
+          consecutiveErrors++;
+          if (consecutiveErrors >= 3) pausedUntil = Date.now() + 30000;
+        }
+        sentPosts.forEach((pn) => reported.delete(pn));
       }
     };
 
     return {
-      observe(node) { if (node) io.observe(node); },
+      setEnabled(flag) {
+        enabled = !!flag;
+        disabled = !enabled;
+        if (disabled) shutdown();
+      },
+      observe(node) {
+        if (disabled || !node) return;
+        ensureObserver()?.observe(node);
+      },
       start() {
+        if (disabled) return;
+        running = true;
         lastTick = Date.now();
-        tickTimer = setInterval(tick, 1000);
-        flushTimer = setInterval(flush, FLUSH_INTERVAL);
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        syncTimers();
       },
       stop() {
-        clearInterval(tickTimer);
-        clearInterval(flushTimer);
-        io.disconnect();
+        if (disabled) {
+          shutdown();
+          return;
+        }
         tick();
+        shutdown();
         flush();
       },
     };
+  }
+
+  function registerPostNode(postNumber, node, ctx) {
+    ctx.nodeMap.set(postNumber, node);
+    ctx.tracker.observe(node);
+    ctx.floorNavigator?.observe(node);
   }
 
 
   /* ============ 6. 树形递归渲染 ============ */
   /**
    * renderNestedTree：递归渲染嵌套树结构。
+   * 整批节点先在离线 DocumentFragment 中装配完毕再一次性挂载到真实 DOM，
+   * 挂载后再统一注册 IntersectionObserver，避免逐条插入触发重复回流。
    * @param {Array} posts - 帖子数组（可能包含 children）
    * @param {HTMLElement} container - DOM 容器
    * @param {object} ctx - 全局上下文
    * @param {number} depth - 当前树深度（用于缩进）
+   * @param {Array} [_pendingObserve] - 内部递归传递的待观察节点列表
    */
-  function renderNestedTree(posts, container, ctx, depth = 0) {
+  function renderNestedTree(posts, container, ctx, depth = 0, _pendingObserve = null) {
     if (!posts || !posts.length) return;
+    const isTopCall = !_pendingObserve;
+    const pendingObserve = _pendingObserve || [];
+    const frag = document.createDocumentFragment();
 
     posts.forEach(post => {
       if (ctx.postMap) ctx.postMap.set(post.post_number, post);
       const node = renderPost(post, depth > 0, ctx, depth);
-      container.appendChild(node);
-      ctx.tracker.observe(node);
       ctx.nodeMap.set(post.post_number, node);
+      pendingObserve.push(node);
 
-      // 递归渲染子回复
+      // 递归渲染子回复（此时 node 尚未挂载，子树在离线 DOM 中装配）
       if (post.children && post.children.length > 0) {
-        const childrenEl = node.querySelector('.ldp-children');
-        renderNestedTree(post.children, childrenEl, ctx, depth + 1);
+        const childrenEl = node.querySelector(':scope > .ldp-children');
+        renderNestedTree(post.children, childrenEl, ctx, depth + 1, pendingObserve);
       }
 
       // 渲染"展示更多"按钮
@@ -2133,7 +2602,18 @@
       if (remaining > 0) {
         renderLoadMoreButton(post, node, remaining, depth);
       }
+
+      frag.appendChild(node);
     });
+
+    container.appendChild(frag);
+
+    if (isTopCall) {
+      pendingObserve.forEach((node) => {
+        ctx.tracker.observe(node);
+        ctx.floorNavigator?.observe(node);
+      });
+    }
   }
 
   /**
@@ -2354,7 +2834,7 @@
 
   function findPostForNode(postNode, ctx) {
     const postNumber = Number(postNode.dataset.postNumber);
-    return ctx.postMap?.get(postNumber) || idToPost.get(Number(postNode.dataset.postId));
+    return ctx.postMap?.get(postNumber) || ctx.idToPost?.get(Number(postNode.dataset.postId));
   }
 
   function findPollForNode(post, pollNode) {
@@ -2470,32 +2950,31 @@
   }
 
   /* ============ 7. 楼层归位（已废弃，保留用于扁平流降级） ============ */
-  function attachPost(p, ctx) {
+  function attachPost(p, ctx, targetContainer = ctx.commentsEl) {
     if (ctx.postMap) ctx.postMap.set(p.post_number, p);
     if (p.post_number === 1) {
       // 1 楼永久常驻：已存在则跳过（防止重复渲染）
       if (ctx.topicEl.querySelector('.ldp-post')) return;
       const node = renderPost(p, false, ctx);
       ctx.topicEl.appendChild(node);
-      ctx.tracker.observe(node);
+      registerPostNode(1, node, ctx);
       return;
     }
     if (ctx.nodeMap.has(p.post_number)) return;
 
     const parentNum = p.reply_to_post_number;
     const node = renderPost(p, !!(parentNum && parentNum !== 1), ctx);
-    ctx.nodeMap.set(p.post_number, node);
+    registerPostNode(p.post_number, node, ctx);
 
     const parentNode = parentNum && parentNum !== 1 ? ctx.nodeMap.get(parentNum) : null;
     if (parentNum && parentNum !== 1 && !parentNode) {
       ctx.pending.push({ num: p.post_number, parent: parentNum });
-      ctx.commentsEl.appendChild(node);
+      targetContainer.appendChild(node);
     } else if (parentNode) {
       parentNode.querySelector(':scope > .ldp-children').appendChild(node);
     } else {
-      ctx.commentsEl.appendChild(node);
+      targetContainer.appendChild(node);
     }
-    ctx.tracker.observe(node);
     if (p.reply_count > 0) ctx.repliesIO.observe(node);
   }
 
@@ -2530,24 +3009,12 @@
             ? ` data-trust-level="${escAttr(String(p.trust_level))}"` : '')
         : '';
 
-    let cooked = isDeleted
+    const cooked = isDeleted
         ? '<p class="ldp-deleted">（帖子已被作者删除）</p>'
         : p.cooked || '';
-    cooked = (() => {
-      const tmp = document.createElement('div');
-      tmp.innerHTML = cooked;
-      tmp.querySelectorAll('a[href]').forEach((a) => {
-        const href = a.getAttribute('href') || '';
-        const isImageLink = /\.(png|jpe?g|gif|webp|bmp|avif)(\?|#|$)/i.test(href);
-        const isLightbox = a.classList.contains('lightbox');
-        if (!isImageLink && !isLightbox) {
-          if (!a.getAttribute('target')) a.setAttribute('target', '_blank');
-        }
-      });
-      return tmp.innerHTML;
-    })();
 
     const boostsHtml = isDeleted ? '' : renderBoosts(p.boosts || []);
+    const boostsSectionHtml = boostsHtml ? `<div class="ldp-boosts-list">${boostsHtml}</div>` : '';
     const reactionsHtml = isDeleted ? '' : renderReactions(p);
     const canBoost = !isDeleted && p.can_boost === true;
     const canDelete = !isDeleted && isME && p.post_number !== 1;
@@ -2589,29 +3056,37 @@
       </div>
       <div class="ldp-content">${cooked}</div>
       ${reactionsHtml}
-      <div class="ldp-boosts-list">${boostsHtml}</div>
-      <div class="ldp-boost-input-wrap">
-        <input type="text" class="ldp-boost-input" maxlength="50"
-          placeholder="Boost ${esc(p.username)}… (最多16字符)">
-        <button class="ldp-emoji-btn ldp-boost-emoji" type="button" title="表情">${EMOJI_BTN_ICON}</button>
-        <button class="ldp-boost-submit" title="发送">✓</button>
-        <button class="ldp-boost-cancel" title="取消">×</button>
-      </div>
+      ${boostsSectionHtml}
       ${actionsHtml}
       <div class="ldp-children"></div>
       <div class="ldp-sub-loading">加载楼中楼中…</div>
       <div class="ldp-sub-actions"><button class="ldp-btn ldp-load-more-replies">展示更多回复 ↓</button></div>
     `;
-    renderPolls(node.querySelector('.ldp-content'), p);
-    prepareSpoilers(node.querySelector('.ldp-content'));
-    renderMath(node);
-    if (reactionsHtml) fetchEmojiData().then(() => refreshEmojiUrls(node)).catch(() => {});
+    const contentEl = node.querySelector(':scope > .ldp-content');
+    if (contentEl && !isDeleted) {
+      contentEl.querySelectorAll('a[href]').forEach((a) => {
+        const href = a.getAttribute('href') || '';
+        const isImageLink = /\.(png|jpe?g|gif|webp|bmp|avif)(\?|#|$)/i.test(href);
+        const isLightbox = a.classList.contains('lightbox');
+        if (!isImageLink && !isLightbox && !a.getAttribute('target')) {
+          a.setAttribute('target', '_blank');
+        }
+      });
+      contentEl.querySelectorAll('img').forEach((img) => {
+        if (!img.getAttribute('loading')) img.setAttribute('loading', 'lazy');
+        if (!img.getAttribute('decoding')) img.setAttribute('decoding', 'async');
+      });
+      renderPolls(contentEl, p);
+      prepareSpoilers(contentEl);
+      renderMath(contentEl);
+    }
+    if (reactionsHtml) scheduleEmojiUrlRefresh(ctx);
     return node;
   }
 
   function markPostDeleted(postNode, ctx) {
     const postNumber = Number(postNode.dataset.postNumber);
-    const post = ctx.postMap?.get(postNumber) || idToPost.get(Number(postNode.dataset.postId));
+    const post = ctx.postMap?.get(postNumber) || ctx.idToPost?.get(Number(postNode.dataset.postId));
     if (post) {
       post.deleted_at = post.deleted_at || new Date().toISOString();
       post.user_deleted = true;
@@ -2717,7 +3192,56 @@
     });
   }
 
-  /* ============ 8. 回复框 ============ */
+  /* ============ 8. 回复框与 Boost 输入框（按需懒创建） ============ */
+  function ensureBoostBox(postNode, ctx) {
+    let wrap = postNode.querySelector(':scope > .ldp-boost-input-wrap');
+    if (wrap) return wrap;
+    const post = ctx ? findPostForNode(postNode, ctx) : null;
+    const username = (post && post.username)
+        || (postNode.querySelector(':scope > .ldp-post-head .ldp-user')?.textContent || '').replace(/^@/, '');
+    wrap = document.createElement('div');
+    wrap.className = 'ldp-boost-input-wrap';
+    wrap.innerHTML = `<input type="text" class="ldp-boost-input" maxlength="50" placeholder="Boost ${escAttr(username)}… (最多16字符)"><button class="ldp-emoji-btn ldp-boost-emoji" type="button" title="表情">${EMOJI_BTN_ICON}</button><button class="ldp-boost-submit" title="发送">✓</button><button class="ldp-boost-cancel" title="取消">×</button>`;
+    const actions = postNode.querySelector(':scope > .ldp-actions');
+    if (actions) actions.before(wrap);
+    else {
+      const anchor = postNode.querySelector(':scope > .ldp-boosts-list')
+          || postNode.querySelector(':scope > .ldp-reactions')
+          || postNode.querySelector(':scope > .ldp-content');
+      if (anchor) anchor.after(wrap);
+      else postNode.appendChild(wrap);
+    }
+    return wrap;
+  }
+
+  function ensureBoostsList(postNode) {
+    let listEl = postNode.querySelector(':scope > .ldp-boosts-list');
+    if (listEl) return listEl;
+    listEl = document.createElement('div');
+    listEl.className = 'ldp-boosts-list';
+    const wrap = postNode.querySelector(':scope > .ldp-boost-input-wrap');
+    const actions = postNode.querySelector(':scope > .ldp-actions');
+    if (wrap) wrap.before(listEl);
+    else if (actions) actions.before(listEl);
+    else {
+      const anchor = postNode.querySelector(':scope > .ldp-reactions')
+          || postNode.querySelector(':scope > .ldp-content');
+      if (anchor) anchor.after(listEl);
+      else postNode.appendChild(listEl);
+    }
+    return listEl;
+  }
+
+  let activeInsertMenuClose = null;
+
+  function closeActiveInsertMenu() {
+    if (typeof activeInsertMenuClose === 'function') {
+      const fn = activeInsertMenuClose;
+      activeInsertMenuClose = null;
+      fn();
+    }
+  }
+
   function ensureReplyBox(post) {
     let box = post.querySelector(':scope > .ldp-replybox');
     if (box) return box;
@@ -2738,12 +3262,15 @@
       insertMenu.hidden = true;
       insertBtn.setAttribute('aria-expanded', 'false');
       document.removeEventListener('mousedown', onInsertMenuOutside, true);
+      if (activeInsertMenuClose === closeInsertMenu) activeInsertMenuClose = null;
     };
     insertBtn.addEventListener('click', (e) => {
       e.preventDefault(); e.stopPropagation();
       if (insertMenu.hidden) {
+        closeActiveInsertMenu();
         insertMenu.hidden = false;
         insertBtn.setAttribute('aria-expanded', 'true');
+        activeInsertMenuClose = closeInsertMenu;
         document.addEventListener('mousedown', onInsertMenuOutside, true);
       } else {
         closeInsertMenu();
@@ -3050,14 +3577,15 @@
     }
 
     try {
-      const children = await fetchAllNestedChildren(ctx.topicId, postNumber);
+      const children = await fetchAllNestedChildren(ctx.topicId, postNumber, ctx.signal);
+      if (ctx.signal?.aborted) return [];
       const postNode = ctx.nodeMap.get(postNumber)
           || button?.closest('.ldp-post');
       if (!postNode) throw new Error(`父楼层 #${postNumber} 尚未渲染`);
 
-      const post = ctx.postMap?.get(postNumber) || idToPost.get(postId);
+      const post = ctx.postMap?.get(postNumber) || ctx.idToPost?.get(postId);
       if (post) post.children = children;
-      indexTree(children);
+      indexTree(children, ctx);
       indexPostsByNumber(children, ctx);
 
       // 清理扁平窗口中可能临时挂在顶层的重复节点；随后用权威嵌套数据重建子树。
@@ -3069,7 +3597,10 @@
       collectNumbers(children);
       childNumbers.forEach((postNum) => {
         const oldNode = ctx.nodeMap.get(postNum);
-        if (oldNode) oldNode.remove();
+        if (oldNode) {
+          ctx.floorNavigator?.unobserve(oldNode);
+          oldNode.remove();
+        }
         ctx.nodeMap.delete(postNum);
       });
       if (ctx.pending) {
@@ -3097,6 +3628,7 @@
         button.disabled = false;
         button.textContent = '展示更多回复 ↓';
       }
+      if (isAbortError(e)) return [];
       if (!silent) {
         alert('加载失败：' + e.message);
         return [];
@@ -3249,8 +3781,7 @@
       }
 
       if (boostBtn && !boostBtn.disabled) {
-        const wrap = postNode.querySelector(':scope > .ldp-boost-input-wrap');
-        if (!wrap) return;
+        const wrap = ensureBoostBox(postNode, ctx);
         const opening = !wrap.classList.contains('open');
         wrap.classList.toggle('open', opening);
         if (opening) wrap.querySelector('.ldp-boost-input').focus();
@@ -3290,7 +3821,7 @@
         try {
           const res = await apiSend(`${BASE}/discourse-boosts/posts/${postId}/boosts`, 'POST', { raw });
           if (res && res.id) {
-            const listEl = postNode.querySelector(':scope > .ldp-boosts-list');
+            const listEl = ensureBoostsList(postNode);
             if (listEl) {
               const bAvatar = res.user && res.user.avatar_template
                   ? BASE + res.user.avatar_template.replace('{size}', '36') : '';
@@ -3335,7 +3866,11 @@
         if (!boostId) return;
         try {
           await apiSend(`${BASE}/discourse-boosts/boosts/${boostId}`, 'DELETE');
+          const listEl = bubble.parentElement;
           bubble.remove();
+          if (listEl && listEl.classList.contains('ldp-boosts-list') && !listEl.children.length) {
+            listEl.remove();
+          }
           const btn = postNode.querySelector(':scope > .ldp-actions > .ldp-boost-btn');
           if (btn) btn.disabled = false;
           if (postNumber === 1) {
@@ -3394,10 +3929,9 @@
                 console.warn('Parent post has no .ldp-children container');
               }
             }
-            ctx.nodeMap.set(postData.post_number, newNode);
             ctx.postMap.set(newPost.post_number, newPost);
-            idToPost.set(newPost.id, newPost);
-            ctx.tracker.observe(newNode);
+            ctx.idToPost?.set(newPost.id, newPost);
+            registerPostNode(postData.post_number, newNode, ctx);
             ctx.totalComments = (ctx.totalComments || 0) + 1;
             updateCommentsHeader(ctx);
             const tip = box.querySelector('.ldp-reply-tip');
@@ -3574,11 +4108,13 @@
     const cached = ctx.postMap?.get(postNumber);
     if (cached) return cached;
 
-    const data = await fetchJSON(`${BASE}/t/${topicId}.json?post_number=${postNumber}`);
+    const data = await fetchJSON(`${BASE}/t/${topicId}.json?post_number=${postNumber}`, {
+      signal: ctx.signal,
+    });
     const posts = data.post_stream?.posts || [];
     posts.forEach((post) => {
       if (ctx.postMap) ctx.postMap.set(post.post_number, post);
-      idToPost.set(post.id, post);
+      ctx.idToPost?.set(post.id, post);
     });
     return posts.find((post) => post.post_number === postNumber) || null;
   }
@@ -3587,7 +4123,7 @@
     if (!post || post.post_number === 1) return ctx.nodeMap.get(1) || null;
 
     if (ctx.postMap) ctx.postMap.set(post.post_number, post);
-    idToPost.set(post.id, post);
+    ctx.idToPost?.set(post.id, post);
 
     let node = ctx.nodeMap.get(post.post_number);
     if (!node) {
@@ -3687,50 +4223,85 @@
     return true;
   }
 
-  function createFloorNavigator(nav, scrollRoot, topicId) {
+  function createFloorNavigator(nav, scrollRoot, topicId, getNode) {
     const thumb = nav.querySelector('.ldp-slider-thumb');
     const tip = nav.querySelector('.ldp-slider-tip');
     const track = nav.querySelector('.ldp-slider-track');
     const modal = nav.parentElement;
+    const visibleNodes = new Set();
     let currentFloor = 1;
     let totalFloors = 1;
+    let cachedTrackHeight = 0;
+    let lastPaintedFloor = -1;
+    let lastPaintedTrackHeight = -1;
     let dragging = false;
     let scrollRaf = 0;
     let suppressClick = false;
     let resizeHandler = null;
-    let mutationObserver = null;
-    let mutationTimer = null;
+    let resizeObserver = null;
     let geometryTimer = null;
+
+    const visibilityIO = new IntersectionObserver((entries) => {
+      let changed = false;
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          if (!visibleNodes.has(entry.target)) {
+            visibleNodes.add(entry.target);
+            changed = true;
+          }
+        } else if (visibleNodes.delete(entry.target)) {
+          changed = true;
+        }
+      });
+      if (changed && !dragging && !nav.hidden && !scrollRaf) {
+        scrollRaf = requestAnimationFrame(updateThumbPosition);
+      }
+    }, { root: scrollRoot, threshold: 0 });
 
     const updateGeometry = () => {
       const bodyRect = scrollRoot.getBoundingClientRect();
       const modalRect = modal.getBoundingClientRect();
       nav.style.top = `${bodyRect.top - modalRect.top}px`;
       nav.style.bottom = `${modalRect.bottom - bodyRect.bottom}px`;
+      cachedTrackHeight = track.offsetHeight || nav.offsetHeight || 0;
+      if (!dragging && !nav.hidden) paint(currentFloor);
     };
-
-    const getRenderedFloors = () => Array.from(
-      scrollRoot.querySelectorAll('.ldp-post[data-post-number]')
-    ).map((node) => Number(node.dataset.postNumber))
-      .filter((floor) => Number.isFinite(floor) && floor >= 1)
-      .filter((floor, index, floors) => floors.indexOf(floor) === index)
-      .sort((a, b) => a - b);
 
     const currentFloorAt = () => {
       if (scrollRoot.scrollTop <= 2) return 1;
+      if (!visibleNodes.size) return currentFloor;
       const rootRect = scrollRoot.getBoundingClientRect();
       const probeY = rootRect.top + Math.min(rootRect.height * 0.35, 260);
-      const heads = Array.from(scrollRoot.querySelectorAll('.ldp-post-head'))
-        .map((head) => ({
-          top: head.getBoundingClientRect().top,
-          floor: Number(head.closest('.ldp-post')?.dataset.postNumber),
-        }))
-        .filter((item) => Number.isFinite(item.floor))
-        .sort((a, b) => a.top - b.top);
-      if (!heads.length) return 1;
-      let floor = heads[0].floor;
-      heads.forEach((item) => { if (item.top <= probeY) floor = item.floor; });
-      return floor;
+      let bestAboveTop = -Infinity;
+      let bestAboveFloor = null;
+      let minTop = Infinity;
+      let minFloor = null;
+
+      visibleNodes.forEach((node) => {
+        if (!node.isConnected) {
+          visibleNodes.delete(node);
+          return;
+        }
+        const floor = Number(node.dataset.postNumber);
+        if (!Number.isFinite(floor)) return;
+        let head = node._ldpHead;
+        if (!head || !head.isConnected) {
+          head = node.querySelector(':scope > .ldp-post-head') || node;
+          node._ldpHead = head;
+        }
+        const top = head.getBoundingClientRect().top;
+        if (top <= probeY && top > bestAboveTop) {
+          bestAboveTop = top;
+          bestAboveFloor = floor;
+        }
+        if (top < minTop) {
+          minTop = top;
+          minFloor = floor;
+        }
+      });
+
+      if (bestAboveFloor !== null) return bestAboveFloor;
+      return minFloor !== null ? minFloor : currentFloor;
     };
 
     const floorFromRatio = (ratio) => Math.max(
@@ -3739,8 +4310,13 @@
 
     const paint = (floor, showTip = false) => {
       currentFloor = Math.max(1, Math.min(totalFloors, Number(floor) || 1));
+      const trackHeight = cachedTrackHeight || track.offsetHeight || nav.offsetHeight;
+      if (!showTip && currentFloor === lastPaintedFloor && trackHeight === lastPaintedTrackHeight) {
+        return;
+      }
+      lastPaintedFloor = currentFloor;
+      lastPaintedTrackHeight = trackHeight;
       const ratio = totalFloors > 1 ? (currentFloor - 1) / (totalFloors - 1) : 0;
-      const trackHeight = track.offsetHeight || nav.offsetHeight;
       const y = 8 + Math.max(0, Math.min(1, ratio)) * trackHeight;
       thumb.style.top = `${y}px`;
       thumb.textContent = String(currentFloor);
@@ -3752,8 +4328,6 @@
     const updateThumbPosition = () => {
       scrollRaf = 0;
       if (dragging || nav.hidden) return;
-      const renderedFloors = getRenderedFloors();
-      if (!renderedFloors.length) return;
       paint(currentFloorAt());
     };
 
@@ -3761,21 +4335,44 @@
       if (!scrollRaf) scrollRaf = requestAnimationFrame(updateThumbPosition);
     };
 
-    const navigateToFloor = (floor) => {
+    const navigateToFloor = (floor, forceReloadFirst = false) => {
       const targetFloor = floorFromRatio(Math.max(0, Math.min(1,
         (floor - 1) / Math.max(1, totalFloors - 1))));
+      // 滑到 1 楼：重新按首次打开逻辑从头加载嵌套树数据（不复用置顶的 1 楼节点）
+      if (targetFloor === 1) {
+        if (targetFloor === currentFloor && !forceReloadFirst) {
+          paint(currentFloor);
+          return;
+        }
+        openModal(topicId, 1, { bypassCache: true });
+        return;
+      }
       if (targetFloor === currentFloor) {
         paint(currentFloor);
         return;
       }
-      // 复用现有目标楼层逻辑：窗口加载、楼号修正、祖先链展开和高亮均由 openModal 完成。
+      // 优先在当前已渲染楼层中原地跳转，避免拆毁重建弹窗与重复请求网络。
+      const existingNode = getNode ? getNode(targetFloor) : null;
+      if (existingNode && existingNode.isConnected) {
+        paint(targetFloor);
+        existingNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        existingNode.classList.remove('ldp-flash');
+        void existingNode.offsetWidth;
+        existingNode.classList.add('ldp-flash');
+        setTimeout(() => existingNode.classList.remove('ldp-flash'), 1700);
+        return;
+      }
+      // 未加载楼层：复用 openModal 完成窗口加载、楼号修正、祖先链展开和高亮。
       openModal(topicId, targetFloor);
     };
 
     let lastTargetFloor = 1;
+    let dragMoved = false;
     const onPointerMove = (event) => {
       if (!dragging) return;
       event.preventDefault();
+      dragMoved = true;
+      lastPaintedFloor = -1;
       const rect = track.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
       lastTargetFloor = floorFromRatio(ratio);
@@ -3795,13 +4392,14 @@
       tip.classList.remove('show');
       document.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('pointerup', onPointerUp);
-      navigateToFloor(lastTargetFloor);
+      navigateToFloor(lastTargetFloor, dragMoved);
     };
 
     thumb.addEventListener('pointerdown', (event) => {
       event.preventDefault();
       event.stopPropagation();
       dragging = true;
+      dragMoved = false;
       lastTargetFloor = currentFloor;
       thumb.style.cursor = 'grabbing';
       tip.classList.add('show');
@@ -3814,27 +4412,33 @@
       if (event.target === thumb) return;
       const rect = track.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-      navigateToFloor(floorFromRatio(ratio));
+      navigateToFloor(floorFromRatio(ratio), true);
     });
 
     scrollRoot.addEventListener('scroll', onScroll, { passive: true });
-    mutationObserver = new MutationObserver(() => {
-      clearTimeout(mutationTimer);
-      mutationTimer = setTimeout(() => {
-        updateGeometry();
-        updateThumbPosition();
-      }, 100);
-    });
-    mutationObserver.observe(scrollRoot, { childList: true, subtree: true });
+    if (typeof ResizeObserver === 'function') {
+      resizeObserver = new ResizeObserver(() => updateGeometry());
+      resizeObserver.observe(scrollRoot);
+      if (modal) resizeObserver.observe(modal);
+    }
     resizeHandler = updateGeometry;
     window.addEventListener('resize', resizeHandler);
     updateGeometry();
     geometryTimer = setTimeout(updateGeometry, 100);
 
     return {
+      observe(node) {
+        if (node) visibilityIO.observe(node);
+      },
+      unobserve(node) {
+        if (!node) return;
+        visibilityIO.unobserve(node);
+        visibleNodes.delete(node);
+      },
       setTotal(total, initialFloor = 1) {
         totalFloors = Math.max(1, Number(total) || 1);
         nav.hidden = totalFloors <= 1;
+        lastPaintedFloor = -1;
         paint(initialFloor);
       },
       refresh: updateGeometry,
@@ -3842,8 +4446,9 @@
         scrollRoot.removeEventListener('scroll', onScroll);
         if (scrollRaf) cancelAnimationFrame(scrollRaf);
         if (resizeHandler) window.removeEventListener('resize', resizeHandler);
-        if (mutationObserver) mutationObserver.disconnect();
-        clearTimeout(mutationTimer);
+        if (resizeObserver) resizeObserver.disconnect();
+        visibilityIO.disconnect();
+        visibleNodes.clear();
         clearTimeout(geometryTimer);
         document.removeEventListener('pointermove', onPointerMove);
         document.removeEventListener('pointerup', onPointerUp);
@@ -3899,19 +4504,24 @@
     wrap.hidden = !parts.length;
   }
 
+  function hasPostWindowCoverage(topicObj, targetPostNumber) {
+    const posts = topicObj?.post_stream?.posts;
+    if (!Array.isArray(posts) || !posts.length) return false;
+    const firstNum = Number(posts[0]?.post_number);
+    const lastNum = Number(posts[posts.length - 1]?.post_number);
+    return Number.isFinite(firstNum) && Number.isFinite(lastNum)
+        && targetPostNumber >= firstNum && targetPostNumber <= lastNum;
+  }
+
   /**
-   * openModal(topicId, targetPostNumber)
+   * openModal(topicId, targetPostNumber, options)
    *
    * targetPostNumber 来源：
    *   - null / undefined → 场景 A（首次打开，从头加载）
-   *   - 0                → 场景 B（已读过，跳到第一条未读）
+   *   - 0                → 场景 B（已读过，跳到第一条未读；未登录直接从头加载）
    *   - N > 0            → 场景 C（通知直达，跳到第 N 楼）
-   *
-   * 优化策略：两阶段并行加载
-   *   阶段 1：请求 topic.json → 立即渲染 1 楼 → 移除骨架屏
-   *   阶段 2：解析 stream → 计算窗口 → 加载评论（后台进行）
    */
-  async function openModal(topicId, targetPostNumber) {
+  async function openModal(topicId, targetPostNumber, options = {}) {
     if (CURRENT_OVERLAY) {
       if (typeof CURRENT_OVERLAY.ldpClose === 'function') CURRENT_OVERLAY.ldpClose();
       else CURRENT_OVERLAY.remove();
@@ -3992,32 +4602,87 @@
     const fBoostBtn = overlay.querySelector('.ldp-f-boost');
     const fBookmarkBtn = overlay.querySelector('.ldp-f-bookmark');
     const fOpenLink = overlay.querySelector('.ldp-f-open');
-    const floorNavigator = createFloorNavigator(overlay.querySelector('.ldp-slider'), body, topicId);
+    fOpenLink.href = `${BASE}/t/${topicId}`;
 
-    const tracker = createReadTracker(topicId, body);
     const ctx = {
       topicId, op: null, topicEl, commentsEl, countEl, emptyEl,
       scrollRoot: body,
+      signal: abortController.signal,
       nodeMap: new Map(),
       postMap: new Map(),
-      tracker,
+      idToPost: new Map(),
+      nestedTreeRoots: [],
+      nestedHasMoreRoots: false,
+      nestedRootsPage: 0,
+      observers: [],
+      cleanups: [],
+      repliesQueue: null,
+      tracker: null,
+      floorNavigator: null,
       totalComments: 0,
       footerReplyCountEl: fReplyCountEl,
       validReactions: null,
     };
+
+    const floorNavigator = createFloorNavigator(
+        overlay.querySelector('.ldp-slider'),
+        body,
+        topicId,
+        (floor) => ctx.nodeMap.get(floor)
+    );
+    const tracker = createReadTracker(topicId, body, {
+      enabled: false,
+      getNode: (pn) => ctx.nodeMap.get(pn),
+      onReported: () => sessionReadTopics.add(String(topicId)),
+    });
+    ctx.floorNavigator = floorNavigator;
+    ctx.tracker = tracker;
 
     const setValidReactions = (topicLike) => {
       const list = topicLike && Array.isArray(topicLike.valid_reactions) ? topicLike.valid_reactions : null;
       ctx.validReactions = list && list.length ? list.slice() : null;
     };
 
+    const trackObserver = (io) => {
+      if (io) ctx.observers.push(io);
+      return io;
+    };
+
+    const bindScrollFallback = (checkFn) => {
+      let rafId = 0;
+      const onScroll = () => {
+        if (rafId) return;
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          checkFn();
+        });
+      };
+      body.addEventListener('scroll', onScroll, { passive: true });
+      const cleanup = () => {
+        body.removeEventListener('scroll', onScroll);
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      };
+      ctx.cleanups.push(cleanup);
+      return cleanup;
+    };
+
     const close = () => {
-      abortController.abort(); // 取消所有进行中的请求
+      abortController.abort(); // 真正取消所有进行中的 fetch 请求
+      ctx.repliesQueue?.clear();
       tracker.stop();
       ctx.repliesIO?.disconnect();
+      ctx.observers.forEach((io) => io.disconnect());
+      ctx.observers.length = 0;
+      ctx.cleanups.forEach((fn) => fn());
+      ctx.cleanups.length = 0;
       floorNavigator.destroy();
       closeUserCard();
       closeReactionPanel();
+      closeEmojiPanel();
+      closeActiveInsertMenu();
       overlay.remove();
       if (CURRENT_OVERLAY === overlay) CURRENT_OVERLAY = null;
       document.removeEventListener('keydown', onEsc);
@@ -4027,6 +4692,51 @@
     overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
     document.addEventListener('keydown', onEsc);
     overlay.ldpClose = close;
+
+    function renderErrorPanel(err, isLoggedIn) {
+      if (maskEl) maskEl.remove();
+      const is429 = err && err.status === 429;
+      const topicUrl = `${BASE}/t/${topicId}`;
+      const waitMs = is429
+          ? Math.max(err.retryAfterMs || 0, Math.max(0, rateLimitedUntil - Date.now()))
+          : 0;
+      let remainSec = Math.ceil(waitMs / 1000);
+
+      const wrap = document.createElement('div');
+      wrap.className = 'ldp-error';
+      const title = is429 ? '请求过于频繁（HTTP 429）' : `加载失败：${err.message}`;
+      const tips = [];
+      if (is429) {
+        tips.push('触发了站点的频率限制，请稍后再试。');
+        if (!isLoggedIn) tips.push('当前处于未登录状态，站点对匿名访客限流更严格，登录账号后可显著减少 429。');
+      }
+      wrap.innerHTML = `
+        <div class="ldp-error-title">${esc(title)}</div>
+        ${tips.map((t) => `<p class="ldp-error-tip">${esc(t)}</p>`).join('')}
+        <div class="ldp-error-actions">
+          <button type="button" class="ldp-error-btn ldp-error-btn-primary ldp-error-retry">重新加载</button>
+          <a class="ldp-error-btn" href="${escAttr(topicUrl)}" target="_blank" rel="noopener">在新标签打开原帖</a>
+        </div>`;
+
+      const retryBtn = wrap.querySelector('.ldp-error-retry');
+      retryBtn.addEventListener('click', () => {
+        openModal(topicId, targetPostNumber, Object.assign({}, options, { bypassCache: true }));
+      });
+      if (is429 && remainSec > 0) {
+        const updateRetryLabel = () => {
+          retryBtn.textContent = remainSec > 0 ? `重新加载（建议等待 ${remainSec}s）` : '重新加载';
+        };
+        updateRetryLabel();
+        const timer = setInterval(() => {
+          remainSec--;
+          updateRetryLabel();
+          if (remainSec <= 0) clearInterval(timer);
+        }, 1000);
+        ctx.cleanups.push(() => clearInterval(timer));
+      }
+
+      body.replaceChildren(wrap);
+    }
 
     /* ---- 底部"已加载全部评论"提示 ---- */
     function showBottomTip() {
@@ -4040,22 +4750,24 @@
 
     /* ---- 主初始化流程（嵌套树 API 加载） ---- */
     let topicData = null;
+    let isLoggedIn = false;
 
     try {
-      // ====== 阶段 1：加载嵌套树数据 ======
-      const mePromise = ensureMe().catch(() => {});
+      // ====== 阶段 1：零请求识别登录态 + 按需拉取数据 ======
+      const meUsername = await ensureMe(abortController.signal);
+      if (abortController.signal.aborted) return;
+      isLoggedIn = !!meUsername;
+      tracker.setEnabled(isLoggedIn);
 
       // 处理跳转到指定楼层的情况（包含通知跳转和已读跳未读）
       let resolvedTarget = targetPostNumber;
       let cachedTopicDetail = null;  // 缓存"已读跳未读"阶段拉到的话题详情，供后面复用，避免重复请求
+      let eagerNestedPromise = null; // 已登录未读新帖：与浏览登记并行发起，减少一次串行 RTT
 
-      // 如果是"已读跳未读"场景（targetPostNumber === 0），需要先获取已读进度
-      if (targetPostNumber === 0) {
-        // 先获取话题元数据以确定已读进度
-        try {
-          const metaRes = await fetch(`${BASE}/t/${topicId}.json?track_visit=true&forceLoad=true`, {
-            method: 'GET',
-            credentials: 'include',
+      const fetchTopicMetaForVisit = async () => fetchJSON(
+          `${BASE}/t/${topicId}.json?track_visit=true&forceLoad=true`,
+          {
+            signal: abortController.signal,
             cache: 'no-store',
             headers: {
               'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -4064,39 +4776,59 @@
               'Discourse-Track-View': 'true',
               'Discourse-Track-View-Topic-Id': String(topicId),
             },
-          });
-          if (metaRes.ok) {
-            const metaData = await metaRes.json();
-            cachedTopicDetail = metaData;
-            setValidReactions(metaData);
-            const lastRead = metaData.last_read_post_number || 0;
-            const highest = metaData.highest_post_number || 1;
-            // 如果有未读评论，跳转到第一条未读
-            if (lastRead > 0 && lastRead < highest) {
-              resolvedTarget = lastRead + 1;
-            }
+          }
+      );
+
+      // 仅已登录且属于"已读跳未读"场景（targetPostNumber === 0）时才查询已读进度并登记浏览；
+      // 未登录用户没有 last_read_post_number，直接跳过此请求可立刻砍半请求数并避免穿透匿名缓存。
+      if (targetPostNumber === 0 && isLoggedIn) {
+        const shouldParallelNested = options.visitedHint === false;
+        if (shouldParallelNested) {
+          eagerNestedPromise = fetchNestedTree(topicId, 0, abortController.signal)
+              .then((data) => ({ ok: true, data }))
+              .catch((err) => ({ ok: false, err }));
+        }
+
+        try {
+          const metaData = await fetchTopicMetaForVisit();
+          cachedTopicDetail = metaData;
+          setValidReactions(metaData);
+          const lastRead = metaData.last_read_post_number || 0;
+          const highest = metaData.highest_post_number || 1;
+          // 如果有未读评论，跳转到第一条未读
+          if (lastRead > 0 && lastRead < highest) {
+            resolvedTarget = lastRead + 1;
           }
         } catch (e) {
-          // 获取已读进度失败，忽略并从头加载
+          if (isAbortError(e) || abortController.signal.aborted) throw e;
+          // 命中 429 时不要吞错后继续撞接口；若并行嵌套树已成功则可降级展示
+          if (e.status === 429) {
+            if (!eagerNestedPromise) throw e;
+            const nestedResult = await eagerNestedPromise;
+            eagerNestedPromise = null;
+            if (!nestedResult.ok) throw e;
+            eagerNestedPromise = Promise.resolve(nestedResult);
+          }
         }
       }
 
       // 如果需要跳转到指定楼层（通知跳转或已读跳未读）
       if (resolvedTarget && resolvedTarget > 1) {
         // 使用扁平流 API 精确定位
+        let opRendered = false;
         try {
-          const anchorUrl = `${BASE}/t/${topicId}.json?post_number=${resolvedTarget}`;
-          const anchorRes = await fetch(anchorUrl, {
-            method: 'GET',
-            credentials: 'include',
-            cache: 'no-store',
-            headers: {
-              'Accept': 'application/json',
-              'X-Requested-With': 'XMLHttpRequest',
-            },
-          });
-          if (!anchorRes.ok) throw new Error('HTTP ' + anchorRes.status);
-          const anchorData = await anchorRes.json();
+          let anchorData = null;
+          if (cachedTopicDetail && hasPostWindowCoverage(cachedTopicDetail, resolvedTarget)) {
+            anchorData = cachedTopicDetail;
+          } else {
+            const anchorUrl = `${BASE}/t/${topicId}.json?post_number=${resolvedTarget}`;
+            anchorData = await fetchJSON(anchorUrl, {
+              signal: abortController.signal,
+              cache: isLoggedIn ? 'no-store' : undefined,
+              headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            });
+          }
+          if (abortController.signal.aborted) return;
 
           const requestedTarget = resolvedTarget;
           resolvedTarget = resolveTargetPostNumber(
@@ -4110,9 +4842,9 @@
             );
           }
 
-          idToPost.clear();
+          ctx.idToPost.clear();
           anchorData.post_stream.posts.forEach((post) => {
-            idToPost.set(post.id, post);
+            ctx.idToPost.set(post.id, post);
             ctx.postMap.set(post.post_number, post);
           });
           setValidReactions(anchorData);
@@ -4128,20 +4860,18 @@
               opPost = cachedTopicDetail.post_stream.posts.find(p => p.post_number === 1);
             } else {
               try {
-                const topicDetailRes = await fetch(`${BASE}/t/${topicId}.json?track_visit=true&forceLoad=true`, {
-                  method: 'GET',
-                  credentials: 'include',
-                  cache: 'no-store',
-                  headers: { 'Accept': 'application/json' },
+                const topicDetailUrl = isLoggedIn
+                    ? `${BASE}/t/${topicId}.json?track_visit=true&forceLoad=true`
+                    : `${BASE}/t/${topicId}.json`;
+                const topicDetail = await fetchJSON(topicDetailUrl, {
+                  signal: abortController.signal,
+                  cache: isLoggedIn ? 'no-store' : undefined,
                 });
-
-                if (topicDetailRes.ok) {
-                  const topicDetail = await topicDetailRes.json();
-                  cachedTopicDetail = topicDetail;
-                  setValidReactions(topicDetail);
-                  opPost = topicDetail.post_stream.posts.find(p => p.post_number === 1);
-                }
+                cachedTopicDetail = topicDetail;
+                setValidReactions(topicDetail);
+                opPost = topicDetail.post_stream.posts.find(p => p.post_number === 1);
               } catch (e) {
+                if (isAbortError(e) || abortController.signal.aborted) return;
                 console.error('加载楼主帖子失败:', e);
               }
             }
@@ -4177,14 +4907,13 @@
           renderTopicTaxonomy(overlay, anchorData);
           updateCommentsHeader(ctx);
 
-          await mePromise;
           // 渲染 1 楼
           const opNode = renderPost(opPost, false, ctx, 0);
           ctx.topicEl.appendChild(opNode);
-          ctx.nodeMap.set(1, opNode);
           ctx.postMap.set(1, opPost);
-          idToPost.set(opPost.id, opPost);
-          ctx.tracker.observe(opNode);
+          ctx.idToPost.set(opPost.id, opPost);
+          registerPostNode(1, opNode, ctx);
+          opRendered = true;
 
           // 立即移除骨架屏
           maskEl.classList.add('hide');
@@ -4201,8 +4930,7 @@
             if (fBoostBtn.disabled) return;
             const opNode = ctx.topicEl.querySelector('.ldp-post');
             if (!opNode) return;
-            const wrap = opNode.querySelector(':scope > .ldp-boost-input-wrap');
-            if (!wrap) return;
+            const wrap = ensureBoostBox(opNode, ctx);
             const opening = !wrap.classList.contains('open');
             wrap.classList.toggle('open', opening);
             if (opening) { wrap.querySelector('.ldp-boost-input').focus(); wrap.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
@@ -4231,17 +4959,9 @@
 
           // 保存完整的帖子流（用于双向加载）
           const streamFull = anchorData.post_stream.stream || [];
-          const stream = streamFull.filter(id => {
-            const cached = anchorData.post_stream.posts.find(p => p.id === id);
-            return !(cached && cached.post_number === 1);
-          });
-
-          // 初始化双向加载状态
-          const postCache = new Map();
-          anchorData.post_stream.posts.forEach(p => postCache.set(p.id, p));
 
           let upCursor = 0;
-          let downCursor = stream.length;
+          let downCursor = streamFull.length;
           let topReached = false;
           let bottomReached = false;
           let loadingDown = false;
@@ -4262,23 +4982,28 @@
             bottomReached = downCursor >= streamFull.length;
           }
 
-          // 渲染目标楼层周围的帖子（使用 attachPost 构建楼中楼关系）
+          // 渲染目标楼层周围的帖子（离线 DocumentFragment 批量装配后一次性挂载）
           loadingTip.classList.add('show');
+          const initialFragment = document.createDocumentFragment();
           anchorData.post_stream.posts.forEach(post => {
             if (post.post_number === 1) return;  // 已渲染
-            attachPost(post, ctx);
+            attachPost(post, ctx, initialFragment);
           });
           reflowPending(ctx);
+          commentsEl.appendChild(initialFragment);
           loadingTip.classList.remove('show');
 
           // 展开完整祖先链，等待滚动稳定后再高亮目标；失败时函数内部降级为扁平定位。
           await locatePost(resolvedTarget, ctx);
+          if (abortController.signal.aborted) return;
 
           // ====== 添加双向加载逻辑 ======
           async function fetchPosts(postIds) {
             if (!postIds || !postIds.length) return [];
             const qs = postIds.map(id => `post_ids[]=${id}`).join('&');
-            const res = await fetchJSON(`${BASE}/t/${topicId}/posts.json?${qs}`);
+            const res = await fetchJSON(`${BASE}/t/${topicId}/posts.json?${qs}`, {
+              signal: abortController.signal,
+            });
             return res.post_stream.posts || [];
           }
 
@@ -4295,19 +5020,23 @@
               }
 
               const posts = await fetchPosts(batch);
+              if (abortController.signal.aborted) return;
+              const downFragment = document.createDocumentFragment();
               posts.forEach(p => {
                 if (p.post_number === 1 || loadedPostIds.has(p.id)) return;
                 loadedPostIds.add(p.id);
-                attachPost(p, ctx);
+                ctx.idToPost.set(p.id, p);
+                attachPost(p, ctx, downFragment);
               });
               reflowPending(ctx);
+              commentsEl.appendChild(downFragment);
 
               downCursor += batch.length;
               bottomReached = downCursor >= streamFull.length;
 
               if (bottomReached) showBottomTip();
             } catch (e) {
-              console.error('向下加载失败:', e);
+              if (!isAbortError(e)) console.error('向下加载失败:', e);
             } finally {
               loadingDown = false;
               loadDownTip.classList.remove('show');
@@ -4336,6 +5065,7 @@
               }
 
               const posts = await fetchPosts(batch);
+              if (abortController.signal.aborted) return;
 
               // 按 stream 顺序处理帖子（不要反转）
               // streamFull 中的顺序：[id1, id2, id3...] 对应楼层号顺序
@@ -4346,18 +5076,13 @@
                   .filter(Boolean);
 
               const fragment = document.createDocumentFragment();
-              const tempCtx = Object.assign({}, ctx, {
-                commentsEl: fragment,
-                nodeMap: ctx.nodeMap,
-                topicEl: ctx.topicEl,
-              });
-
               orderedPosts.forEach(p => {
                 if (p.post_number === 1 || loadedPostIds.has(p.id)) return;
                 loadedPostIds.add(p.id);
-                attachPost(p, tempCtx);
+                ctx.idToPost.set(p.id, p);
+                attachPost(p, ctx, fragment);
               });
-              reflowPending(tempCtx);
+              reflowPending(ctx);
 
               commentsEl.prepend(fragment);
 
@@ -4377,40 +5102,48 @@
                 commentsEl.before(tip);
               }
             } catch (e) {
-              console.error('向上加载失败:', e);
+              if (!isAbortError(e)) console.error('向上加载失败:', e);
             } finally {
               loadingUp = false;
               loadUpTip.classList.remove('show');
             }
           }
 
-          // 监听滚动事件
+          // 监听滚动事件（统一纳入 ctx.observers / rAF 节流）
           if (!bottomReached) {
-            const sentinelDownIO = new IntersectionObserver(
+            const sentinelDownIO = trackObserver(new IntersectionObserver(
                 (entries) => { if (entries.some(en => en.isIntersecting) && !isAnchoring) loadDown(); },
                 { root: body, rootMargin: '300px' }
-            );
+            ));
             sentinelDownIO.observe(downSentinel);
           }
 
           if (!topReached) {
-            const sentinelUpIO = new IntersectionObserver(
+            const sentinelUpIO = trackObserver(new IntersectionObserver(
                 (entries) => { if (entries.some(en => en.isIntersecting) && !isAnchoring) loadUp(); },
                 { root: body, rootMargin: '600px' }
-            );
+            ));
             sentinelUpIO.observe(upSentinel);
           }
 
-          body.addEventListener('scroll', () => {
-            if (isAnchoring) return;
-            const { scrollTop, scrollHeight, clientHeight } = body;
-            if (scrollHeight - scrollTop - clientHeight < 400) loadDown();
-            if (scrollTop < 800) loadUp();
-          }, { passive: true });
+          if (!bottomReached || !topReached) {
+            const stopScrollFallback = bindScrollFallback(() => {
+              if (isAnchoring) return;
+              if (bottomReached && topReached) {
+                stopScrollFallback();
+                return;
+              }
+              const { scrollTop, scrollHeight, clientHeight } = body;
+              if (!bottomReached && !loadingDown && scrollHeight - scrollTop - clientHeight < 400) loadDown();
+              if (!topReached && !loadingUp && scrollTop < 800) loadUp();
+            });
+          }
 
           // locatePost 已等待滚动真正停止，可以安全开放双向加载。
           isAnchoring = false;
 
+          // 低并发队列控制楼中楼自动展开，避免滚动经过多条楼层时并发扫射触发 429。
+          ctx.repliesQueue = createTaskQueue(2, 150);
           const repliesObserver = new IntersectionObserver((entries, observer) => {
             entries.forEach((entry) => {
               if (!entry.isIntersecting) return;
@@ -4418,20 +5151,37 @@
               observer.unobserve(node);
               if (node.dataset.repliesLoaded === '1') return;
 
+              const revealManual = () => {
+                const actionsEl = node.querySelector(':scope > .ldp-sub-actions');
+                if (actionsEl) actionsEl.style.display = 'block';
+              };
+
+              if (Date.now() < rateLimitedUntil) {
+                revealManual();
+                return;
+              }
+
               const postId = Number(node.dataset.postId);
               const postNumber = Number(node.dataset.postNumber);
               const loadingEl = node.querySelector(':scope > .ldp-sub-loading');
-              if (loadingEl) loadingEl.style.display = 'block';
 
-              loadAllChildren(postId, postNumber, null, ctx, true)
-                .catch((err) => {
-                  console.error(`[LinuxDo 增强阅读] 楼层 #${postNumber} 楼中楼自动加载失败:`, err);
-                  const actionsEl = node.querySelector(':scope > .ldp-sub-actions');
-                  if (actionsEl) actionsEl.style.display = 'block';
-                })
-                .finally(() => {
+              ctx.repliesQueue.add(async () => {
+                if (!node.isConnected || node.dataset.repliesLoaded === '1') return;
+                if (Date.now() < rateLimitedUntil) {
+                  revealManual();
+                  return;
+                }
+                if (loadingEl) loadingEl.style.display = 'block';
+                try {
+                  await loadAllChildren(postId, postNumber, null, ctx, true);
+                } finally {
                   if (loadingEl) loadingEl.style.display = 'none';
-                });
+                }
+              }, abortController.signal).catch((err) => {
+                if (isAbortError(err) || abortController.signal.aborted) return;
+                console.error(`[LinuxDo 增强阅读] 楼层 #${postNumber} 楼中楼自动加载失败:`, err);
+                revealManual();
+              });
             });
           }, { root: body, rootMargin: '300px' });
           ctx.repliesIO = repliesObserver;
@@ -4440,17 +5190,40 @@
           });
           lazyReplyNodes.clear();
 
-          showBottomTip();
+          if (bottomReached) showBottomTip();
 
         } catch (e) {
+          if (isAbortError(e) || abortController.signal.aborted) return;
+          if (!opRendered) throw e;
           alert('加载失败：' + e.message);
         }
 
         return;  // 跳转场景直接返回，不加载完整嵌套树
       }
 
-      // 正常浏览：加载嵌套树 API
-      let nestedResponse = await fetchNestedTree(topicId, 0);
+      // 正常浏览：加载嵌套树 API（优先复用并行请求、0 评论缓存或未登录短期缓存）
+      let nestedResponse = null;
+      if (eagerNestedPromise) {
+        const nestedResult = await eagerNestedPromise;
+        if (nestedResult.ok) {
+          nestedResponse = nestedResult.data;
+        } else if (cachedTopicDetail && (cachedTopicDetail.posts_count || 1) <= 1) {
+          nestedResponse = cachedTopicDetail;
+        } else {
+          throw nestedResult.err;
+        }
+      } else if (cachedTopicDetail && (cachedTopicDetail.posts_count || 1) <= 1) {
+        nestedResponse = cachedTopicDetail;
+      } else if (!isLoggedIn && !options.bypassCache) {
+        nestedResponse = getAnonNestedCache(topicId);
+      }
+      if (!nestedResponse) {
+        nestedResponse = await fetchNestedTree(topicId, 0, abortController.signal);
+        if (!isLoggedIn && nestedResponse && (Array.isArray(nestedResponse.roots) || Array.isArray(nestedResponse.post_stream?.posts))) {
+          setAnonNestedCache(topicId, nestedResponse);
+        }
+      }
+      if (abortController.signal.aborted) return;
 
       if (Array.isArray(nestedResponse.post_stream?.posts)) {
         const converted = standardTopicToNestedTree(nestedResponse);
@@ -4462,21 +5235,21 @@
       if (nestedResponse.roots && nestedResponse.roots.length >= 0) {
         // 成功获取嵌套树数据
         const opPost = nestedResponse.op_post;
-        let roots = nestedResponse.roots;
+        const roots = nestedResponse.roots;
         const topicMeta = nestedResponse.topic;
         setValidReactions(topicMeta);
-        nestedHasMoreRoots = nestedResponse.has_more_roots || false;
-        nestedRootsPage = nestedResponse.page || 0;
-        nestedTreeRoots = roots;
+        ctx.nestedHasMoreRoots = nestedResponse.has_more_roots || false;
+        ctx.nestedRootsPage = nestedResponse.page || 0;
+        ctx.nestedTreeRoots = roots;
 
         if (!opPost) {
           throw new Error('服务器返回数据缺少 OP 帖子');
         }
 
-        // 建立混合索引
-        idToPost.clear();
-        idToPost.set(opPost.id, opPost);
-        indexTree(roots);
+        // 建立混合索引（归属当前弹窗 ctx，避免快速切帖串扰）
+        ctx.idToPost.clear();
+        ctx.idToPost.set(opPost.id, opPost);
+        indexTree(roots, ctx);
         ctx.postMap.clear();
         ctx.postMap.set(1, opPost);
         indexPostsByNumber(roots, ctx);
@@ -4512,12 +5285,10 @@
         renderTopicTaxonomy(overlay, topicMeta);
         updateCommentsHeader(ctx);
 
-        await mePromise;
         // 渲染 1 楼
         const opNode = renderPost(opPost, false, ctx, 0);
         ctx.topicEl.appendChild(opNode);
-        ctx.nodeMap.set(1, opNode);
-        ctx.tracker.observe(opNode);
+        registerPostNode(1, opNode, ctx);
 
         // 立即移除骨架屏
         maskEl.classList.add('hide');
@@ -4534,8 +5305,7 @@
           if (fBoostBtn.disabled) return;
           const opNode = ctx.topicEl.querySelector('.ldp-post');
           if (!opNode) return;
-          const wrap = opNode.querySelector(':scope > .ldp-boost-input-wrap');
-          if (!wrap) return;
+          const wrap = ensureBoostBox(opNode, ctx);
           const opening = !wrap.classList.contains('open');
           wrap.classList.toggle('open', opening);
           if (opening) { wrap.querySelector('.ldp-boost-input').focus(); wrap.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
@@ -4561,69 +5331,76 @@
           loadingTip.classList.remove('show');
 
           // 如果有更多顶层回复，添加滚动监听器
-          if (nestedHasMoreRoots) {
+          if (ctx.nestedHasMoreRoots) {
             let isLoadingMore = false;  // 加载锁
 
             // IntersectionObserver 监听底部哨兵
-            const sentinelDownIO = new IntersectionObserver(
+            const sentinelDownIO = trackObserver(new IntersectionObserver(
                 (entries) => {
                   if (entries.some((en) => en.isIntersecting) && !isLoadingMore) {
                     loadMoreRoots();
                   }
                 },
                 { root: body, rootMargin: '300px' }
-            );
+            ));
             sentinelDownIO.observe(downSentinel);
 
-            // scroll 事件兜底
-            body.addEventListener('scroll', () => {
+            // scroll 事件兜底（rAF 节流，加载完自动移除）
+            const stopScrollFallback = bindScrollFallback(() => {
+              if (!ctx.nestedHasMoreRoots) {
+                stopScrollFallback();
+                return;
+              }
               if (isLoadingMore) return;
               const { scrollTop, scrollHeight, clientHeight } = body;
               if (scrollHeight - scrollTop - clientHeight < 400) {
                 loadMoreRoots();
               }
-            }, { passive: true });
+            });
 
             // 加载更多顶层回复
             async function loadMoreRoots() {
-              if (!nestedHasMoreRoots || isLoadingMore) return;
+              if (!ctx.nestedHasMoreRoots || isLoadingMore) return;
 
               isLoadingMore = true;
               loadDownTip.classList.add('show');
               try {
-                const nextPage = nestedRootsPage + 1;
-                const response = await fetchNestedTree(topicId, nextPage);
+                const nextPage = ctx.nestedRootsPage + 1;
+                const response = await fetchNestedTree(topicId, nextPage, abortController.signal);
+                if (abortController.signal.aborted) return;
 
                 if (response.roots && response.roots.length > 0) {
-                  // 去重：过滤已存在的帖子
-                  const existingIds = new Set(nestedTreeRoots.map(r => r.id));
-                  const newRoots = response.roots.filter(r => !existingIds.has(r.id));
+                  // 去重：O(1) 查 ctx.idToPost 过滤已存在的帖子
+                  const newRoots = response.roots.filter(r => !ctx.idToPost.has(r.id));
 
                   if (newRoots.length > 0) {
                     // 追加新数据到索引
-                    indexTree(newRoots);
+                    indexTree(newRoots, ctx);
+                    indexPostsByNumber(newRoots, ctx);
 
                     // 追加到内存树
-                    nestedTreeRoots = nestedTreeRoots.concat(newRoots);
+                    ctx.nestedTreeRoots = ctx.nestedTreeRoots.concat(newRoots);
 
                     // 渲染新数据
                     renderNestedTree(newRoots, commentsEl, ctx, 1);
                   }
 
                   // 更新状态
-                  nestedHasMoreRoots = response.has_more_roots || false;
-                  nestedRootsPage = response.page || nextPage;
+                  ctx.nestedHasMoreRoots = response.has_more_roots || false;
+                  ctx.nestedRootsPage = response.page || nextPage;
 
-                  if (!nestedHasMoreRoots) {
+                  if (!ctx.nestedHasMoreRoots) {
                     showBottomTip();
+                    stopScrollFallback();
                   }
                 } else {
                   // 没有新数据，停止加载
-                  nestedHasMoreRoots = false;
+                  ctx.nestedHasMoreRoots = false;
                   showBottomTip();
+                  stopScrollFallback();
                 }
               } catch (e) {
-                console.error('加载更多评论失败:', e);
+                if (!isAbortError(e)) console.error('加载更多评论失败:', e);
               } finally {
                 isLoadingMore = false;
                 loadDownTip.classList.remove('show');
@@ -4634,7 +5411,7 @@
           }
         } catch (err) {
           loadingTip.classList.remove('show');
-          alert('渲染评论失败：' + err.message);
+          if (!isAbortError(err)) alert('渲染评论失败：' + err.message);
         }
 
       } else if (nestedResponse.flat_topic) {
@@ -4646,13 +5423,12 @@
       }
 
     } catch (err) {
-      if (err.name === 'AbortError') {
+      if (isAbortError(err) || abortController.signal.aborted) {
         // 用户关闭弹框，静默退出
         return;
       }
-      // 加载失败，显示错误
-      if (maskEl) maskEl.remove();
-      body.innerHTML = `<div class="ldp-error">加载失败：${esc(err.message)}</div>`;
+      // 加载失败，展示友好错误面板（支持重试与新标签打开原帖）
+      renderErrorPanel(err, isLoggedIn);
     }
   }
 
@@ -4682,11 +5458,17 @@
       openModal(topicId, targetPostNumber);
     } else if (isTitle || inSearch) {
       // 列表页/搜索结果点击标题 → 场景 A/B 自动判断
-      // 传 0 触发"已读跳未读"逻辑，openModal 内部会检查 last_read_post_number
-      openModal(topicId, 0);
+      // 仅对明确可见且未读的列表行启用并行首屏，减少一次串行 RTT
+      const topicRow = a.closest('tr.topic-list-item, .topic-list-item');
+      const visitedHint = topicRow
+          ? (topicRow.classList.contains('visited')
+              || !!topicRow.querySelector('.unread-posts, .badge-notification.unread-posts')
+              || sessionReadTopics.has(String(topicId)))
+          : true;
+      openModal(topicId, 0, { visitedHint });
     } else {
       // 其他情况（菜单里的帖子链接，无具体楼层）→ 场景 A/B
-      openModal(topicId, 0);
+      openModal(topicId, 0, { visitedHint: true });
     }
   }, true);
 })();
